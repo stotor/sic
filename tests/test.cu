@@ -1027,9 +1027,9 @@ void phase_images() {
     seg = worse(seg, segment(tilted, e1(1, -.8), g1));
     const std::vector<double> before = draw(mesh(tilted, {e1(1, -.8)}), g1);
     set(3, 4, 0, 1, -1, 1, 16, 16);
-    const std::vector<double> codex = draw(mesh<1>({v1(5.5, 0), v1(6.5, 4)}, {e1(0, 1)}), g1);
+    const std::vector<double> quarter = draw(mesh<1>({v1(5.5, 0), v1(6.5, 4)}, {e1(0, 1)}), g1);
     double in = 0;
-    for (double x : codex) in += x;
+    for (double x : quarter) in += x;
     seg = worse(seg, worse(segment({v1(5.5, 0), v1(6.5, 4)}, e1(0, 1), g1), std::fabs(in - .25)));
     set(0, 3, 0, 0, 0, 1, 64, 50);
     seg = worse(seg, segment({v1(4.2, -3), v1(9.7, 4)}, e1(0, 1), g1));
