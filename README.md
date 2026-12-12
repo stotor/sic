@@ -9,20 +9,59 @@ alternative implementations. Everything runs on the GPU; the host parses options
 It is a rewrite of two earlier codes by the same group: a large research code (the "full code" below: ~29,500 lines,
 92 files, with tuned SIC and PIC engines) and a compact 1D/2D code. It has the compact code's features plus 3D
 (tetrahedra on a Kuhn lattice), species and the two problems, and most of the full code's speed (see Performance).
+The full code is unpublished: it is named below for provenance and as the reference for comparisons, and is not
+needed to build or run this one.
 
 ## Build and run
 
-An NVIDIA GPU (the default target is sm_86, RTX 30 series; `make ARCH=sm_XX` for another), CUDA 12 (tested with nvcc
-12.9) and a C++17 host compiler (tested with gcc 14).
+An NVIDIA GPU (the default target is sm_86, RTX 30 series; for another, `make ARCH=sm_XY` with X.Y from `nvidia-smi
+--query-gpu=compute_cap --format=csv`), CUDA 12 (tested with nvcc 12.9, which must be on the PATH, or `make
+NVCC=/path/to/nvcc`) and a C++17 host compiler (tested with gcc 14). Each CUDA release accepts gcc up to some version
+(12.9: gcc 14); with a newer default gcc, nvcc stops with "unsupported GNU version", and `make NVCC="nvcc -ccbin
+g++-14"` points it at an older one. A binary built for a newer GPU than the one it runs on stops with "no kernel image
+is available for execution on the device". Make does not notice a new ARCH or NVCC: `make clean` first.
+
+**First run: island coalescence** (P22, below), through the merger:
 
 ```sh
 make -j6                                     # build/sic (double precision), build/sic-single (single)
-./build/sic --problem weibel --dim 1 --output w1d          # the paper's W1D deck: 128 cells, 500 steps, < 1 s
-./build/sic-single --problem weibel --dim 3 --output w3d   # W3D: 32^3, beams +-(0.1, 0.5, 0), 600 steps
-./build/sic-single --problem fadeev --dim 2 --output p22          # P22 (refine 1, 20M vertices per species): to the cap
-./build/sic-single --problem fadeev --dim 2 --mass positrons=25 --output p22_ions          # positive species m 25
+mkdir -p out                                 # each run writes a new directory; out/ is git-ignored
+./build/sic-single --problem fadeev --dim 2 --steps 300 --no-snapshot --render-every 50 --render sheet_electrons,sheet_positrons --render-scale 5 --output out/p22
+python3 tools/view.py out/p22                # numpy, matplotlib: out/p22/history.png, out/p22/frames_sheet_electrons.png
+```
+
+The P22 deck's first 300 of its 346 steps (all 346 need more GPU memory, below), to t = 12.50: 5 s on an RTX 3090 Ti,
+a peak of about 5.3 GiB of GPU memory (it ran with 7.3 GiB free), 25 MB written: history.csv and, every 50 steps, a
+960 x 960 density image of each sheet species. Rows of history.csv (from run to run the energies vary by about 1e-7
+and the vertex counts by about 1e-4, with the order of the atomic additions: see Accumulation below):
+
+| step | time | magnetic | kinetic | electric | vertices of each sheet species | of each background species |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 0 | 179.50638 | 33.510125 | 0 | 37,056 | 37,056 |
+| 100 | 4.1652 | 150.75168 | 55.448579 | 6.549497 | 186,070 | 140,628 |
+| 200 | 8.3304 | 134.66176 | 73.350878 | 4.761896 | 795,280 | 490,900 |
+| 300 | 12.4956 | 117.9196 | 91.80004 | 2.856061 | 7.770M | 6.047M |
+
+The islands' magnetic energy goes into the sheets' motion, the electric energy peaks at 7.0 near t = 3.5, and the
+total (213.0165 at the start) stays within 0.21%. The frames: two islands that pinch into a thin sheet with dense
+cores (t = 2), are drawn together (t = 4 to 8), touch (t = 10.4) and are one island at t = 12.5.
+
+Other runs:
+
+```sh
+./build/sic --problem weibel --dim 1 --output out/w1d          # the paper's W1D deck: 128 cells, 500 steps, < 1 s
+./build/sic-single --problem weibel --dim 3 --steps 300 --no-snapshot --output out/w3d   # W3D (32^3, beams +-(0.1, 0.5, 0)) through saturation: 8 s
+./build/sic-single --problem fadeev --dim 2 --no-snapshot --output out/p22_full          # P22 (refine 1, 20M vertices per species): 346 steps, 11 s
+./build/sic-single --problem fadeev --dim 2 --mass positrons=25 --no-snapshot --output out/p22_ions   # positive species m 25: to the cap, 5 s
 ./build/sic --help
 ```
+
+- W3D: the deck's 600 steps take hours. The magnetic energy saturates near step 280; past step 290 the fixed mesh
+  stretches and the bisection kernel takes over (seconds a step by step 330, about a minute a step past 360). A run
+  prints nothing between its start and its end; history.csv gains a row each step.
+- P22: all 346 steps (t = 14.41) end with 19.5M vertices per sheet species, just under the cap, and need more than 16
+  GiB of GPU memory (peaks of 14.6 to 15.4 GiB; they ran out with 15.3 GiB free). Without `--no-snapshot` P22 ends by
+  writing 17 GB of CSV files (3 minutes). With `--mass positrons=25` the sheet electrons reach the cap after step 315.
 
 On a shared machine run it through the scheduler (e.g. `srun --gres=gpu:1 ./build/sic-single ...`).
 
@@ -140,8 +179,8 @@ last). Everything in plasma units. Every file is closed explicitly: a failed wri
   its density times the length of the sample's ray inside it and the slab, so folds and caustic surfaces show as bright
   sheets; a tetrahedron of zero volume adds nothing (its charge lies in a plane). PIC: the particles' charge per pixel
   column in the slab. This is the full code's
-  frame layout: its `studies/render/make_composite.py RUN OUT.mp4 SPECIES_A SPECIES_B` makes a two-colour movie of
-  them.
+  frame layout. `python3 tools/view.py RUN [SPECIES]` writes a PNG of each frame (log scale) and one of a species'
+  frames side by side, and plots history.csv.
 
 ## Code map and where to start reading
 
@@ -153,6 +192,7 @@ last). Everything in plasma units. Every file is closed explicitly: a failed wri
 | `src/fields.cu` | 313 | the vertex push, the Yee update, the diagnostics (energies, momentum, spectra), the problems' initial magnetic fields |
 | `src/main.cu` | 916 | options and the two problems, the loop, output (history, field and mesh dumps, density images, phase-space frames, spectra, snapshot) |
 | `tests/test.cu` | 1766 | tests against independent references (below) |
+| `tools/view.py` | 75 | a quick look at a run: history.csv plotted, density frames as PNGs (Python, numpy, matplotlib) |
 
 A reading order:
 1. **`sic.hpp`, top to bottom.** The data first (`Pos`, `Vertex`, `Element`, `Mesh`, `Fields`, `Species`,
@@ -282,8 +322,10 @@ conductor's surface charge is not evolved).
 
 ## Tests
 
-`make build/test build/test-single`, then run both on a GPU (seconds each; they also run the program built next to
-them). A status bit set on the GPU or a NaN error fails a test. 149 checks in each precision:
+`make build/test build/test-single`, then run both on a GPU, `./build/test` and `./build/test-single` (seconds each;
+they also run the program built next to them, in scratch directories under /tmp that they remove). Each check prints
+PASS or FAIL and its measured value; a run ends with "ALL PASSED: 0 failure(s)". A status bit set on the GPU or a NaN
+error fails a test. 149 checks in each precision:
 - **density moments** of random elements of every size against an exact oracle (B-splines reproduce polynomials up
   to their order; the simplex means come from barycentric expansion, independent of the deposit code);
 - **additivity**: an element deposits exactly what its 2^(3D) material sub-elements deposit, cut configurations
@@ -346,7 +388,9 @@ Single precision, RTX 3090 Ti at 450 W, ms per step, measured at commit c492fbd 
 electron species: `--drift .1 --perturb 0 --dt .1 --offset .5/vpc`, vertices at cell centres as now; 4096 cells (1D),
 256^2 (2D), 64^3 (3D); refinement limits .75 (1D), 1.25 (2D, 3D); perturbed cases with `--perturb .1`; PIC 1024^2 x 16
 ppc, 128^3 x 8), alternated with the full code's matching runs. The kernels are the same now; a second species costs
-its own deposit.
+its own deposit. These numbers come from the development history, which this repository does not include (c492fbd is
+one of its commits), and the options `--drift`, `--perturb` and `--offset` have since been removed: the cases cannot
+be rerun as written.
 
 | case | this code | full code | full / new |
 |---|---:|---:|---:|
