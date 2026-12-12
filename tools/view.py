@@ -16,6 +16,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
+if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+    sys.exit(__doc__)
 run = pathlib.Path(sys.argv[1])
 h = np.atleast_1d(np.genfromtxt(run / "history.csv", delimiter=",", names=True))
 species = [n[len("vertices_"):] for n in h.dtype.names if n.startswith("vertices_")]

@@ -50,7 +50,8 @@ More rows: README, "Build and run".
 ## Output (details: README, "Output")
 - `run.txt`: parameters and species. `timing.txt`: loop seconds, steps, why the run stopped.
 - `history.csv`: a row per step: energies, Gauss residual, vertices; per species kinetic energy, vertices, momentum.
-- `render/<step>/<species>_n.npy` (`--render-every`): float16 density images, row 0 at the lowest y.
+- `render/<step>/<species>_n.npy` (`--render-every`): float16 density images, row 0 at the lowest v (2D: v = y; 3D:
+  u, v are the two axes besides the view axis, in order).
 - `fields/<step>.npy` (`--fields-every`): float32 [10][nz][ny][nx], rho, J, E, B on the Yee grid.
 - `phase<k>/<step>/<species>_f.npy`, `spectra_<species>.csv`, `mesh/<step>/*.npy`: phase space, spectra, mesh dumps.
 - Unless `--no-snapshot`, the final state as CSV: `fields.csv`, `vertices_<species>.csv`, `elements_<species>.csv`.

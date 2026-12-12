@@ -52,7 +52,7 @@ Other runs:
 ./build/sic --problem weibel --dim 1 --output out/w1d          # the paper's W1D deck: 128 cells, 500 steps, < 1 s
 ./build/sic-single --problem weibel --dim 3 --steps 300 --no-snapshot --output out/w3d   # W3D (32^3, beams +-(0.1, 0.5, 0)) through saturation: 8 s
 ./build/sic-single --problem fadeev --dim 2 --no-snapshot --output out/p22_full          # P22 (refine 1, 20M vertices per species): 346 steps, 11 s
-./build/sic-single --problem fadeev --dim 2 --mass positrons=25 --no-snapshot --output out/p22_ions   # positive species m 25: to the cap, 5 s
+./build/sic-single --problem fadeev --dim 2 --mass positrons=25 --no-snapshot --output out/p22_ions   # positive species m 25: to the cap, 5 s, 9.2 GiB of GPU memory
 ./build/sic --help
 ```
 
@@ -192,7 +192,7 @@ last). Everything in plasma units. Every file is closed explicitly: a failed wri
 | `src/fields.cu` | 313 | the vertex push, the Yee update, the diagnostics (energies, momentum, spectra), the problems' initial magnetic fields |
 | `src/main.cu` | 916 | options and the two problems, the loop, output (history, field and mesh dumps, density images, phase-space frames, spectra, snapshot) |
 | `tests/test.cu` | 1766 | tests against independent references (below) |
-| `tools/view.py` | 75 | a quick look at a run: history.csv plotted, density frames as PNGs (Python, numpy, matplotlib) |
+| `tools/view.py` | 77 | a quick look at a run: history.csv plotted, density frames as PNGs (Python, numpy, matplotlib) |
 
 A reading order:
 1. **`sic.hpp`, top to bottom.** The data first (`Pos`, `Vertex`, `Element`, `Mesh`, `Fields`, `Species`,
