@@ -65,7 +65,9 @@ struct Species {
     double perturb = 0;                         // (tests) u_d += perturb sin(2 pi x_d / L_d) along the active axes
 };
 struct Fadeev { double b0 = 1.6, lambda = 1, eps = .4, kick = -.5, guide = 0, bg = 0; int islands = 2; };  // (bg: main.cu)
-struct Seed { double amplitude = 0; int modes = 0, kmax = 0; long long rng = 1; };  // random B modes (main.cu)
+// Random B modes: wave numbers up to kmax per axis (waves per box length), or with `shortest` > 0 every wave that is no
+// shorter than that along any axis (c/w_p; the same waves in a box of any size).
+struct Seed { double amplitude = 0; int modes = 0, kmax = 0; long long rng = 1; double shortest = 0; };
 // A phase-space image's plane: axis[k] 0..2 the positions x, y, z (over the whole box), 3..5 the momenta ux, uy, uz
 // (per mass, units of c; over [lo[k], hi[k]]).
 struct PhaseView { int axis[2]; double lo[2], hi[2]; };
@@ -80,6 +82,7 @@ struct Options {  // the run as given on the command line (main.cu: parse)
     bool pic = false, curved = false, snapshot = true;
     int ppc = 0, vpc = 1, steps = 20, diag_every = 1, fields_every = 0, sort_every = 100;  // ppc 0: 4 (8 in 3D)
     Real refine = 0;                     // cells
+    int refine_passes = 0;               // at most, per species and step (0: until no edge is too long)
     std::size_t max_vertices = 2000000;  // per species
     int render_every = 0, render_substeps = 1;  // density images (2D) and column images (3D): every N steps, K per step
     double render_scale = 10, render_window[4] = {0, 0, 0, 0};  // pixels per cell; u0 u1 v0 v1 (c/w_p; 0 0 0 0: box)

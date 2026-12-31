@@ -263,10 +263,10 @@ __global__ void k_renumber(Element<D>* e, int* mid, int n, const int* moved_to, 
 // ---- refinement -------------------------------------------------------------------------------------------------
 // Every element votes for its longest edge if that is longer than the limit, and an edge is bisected when every element
 // around it voted for it. The mesh stays conforming, and the globally longest edge is always bisected, so passes repeat
-// until no edge is too long. A new vertex interpolates the positions at both time levels, so the density at either
-// level is unchanged, and the momentum. An edge is its two vertices (the lower first) and the image of the second
-// relative to the first, packed in a key (sic.hpp: vote); a record is (key << 1 | vote, element), and sorting puts an
-// edge's non-voting records first.
+// until no edge is too long (or o.refine_passes times: the rest waits for the next step). A new vertex interpolates the
+// positions at both time levels, so the density at either level is unchanged, and the momentum. An edge is its two
+// vertices (the lower first) and the image of the second relative to the first, packed in a key (sic.hpp: vote); a
+// record is (key << 1 | vote, element), and sorting puts an edge's non-voting records first.
 // Curved 1D: the length is the curve's (folds included), a split adds the points at s = 1/4 and 3/4 as the children's
 // midpoints, and the old midpoint becomes their shared corner.
 template<int D, bool CURVED>
@@ -441,7 +441,7 @@ template<int D> std::size_t refine(Mesh<D>& m, const Options& o, Work& w) {
     const std::size_t before = m.vertex.size();
     const bool curved = D == 1 && o.curved;
     int listed = -1;  // the first pass votes every element; a later one only those that can have changed (w.todo)
-    for (int pass = 0; pass < 64; ++pass) {
+    for (int pass = 0; pass < (o.refine_passes ? o.refine_passes : 64); ++pass) {
         const int nv = int(m.vertex.size()), ne = int(m.element.size()), voters = listed < 0 ? ne : listed;
         const int* mid = m.mid.empty() ? nullptr : ptr(m.mid);
         // This pass's records; if they did not fit the buffer (the count is complete even then), again with room for all.
@@ -485,6 +485,7 @@ template<int D> std::size_t refine(Mesh<D>& m, const Options& o, Work& w) {
         thrust::sequence(fast(), w.todo.begin() + listed, w.todo.begin() + listed + children, ne);
         listed += int(children);
     }
+    if (o.refine_passes) return m.vertex.size() - before;
     throw std::runtime_error("refinement did not finish in 64 passes");
 }
 

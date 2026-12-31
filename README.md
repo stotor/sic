@@ -76,9 +76,11 @@ cells). The default time step is 0.9 dx / sqrt(dim) (`--dt` in 1/w_p, at most 0.
 density 1 each with momenta +-u (`--u`, default (0.1, 0.5, 0)) through immobile ions (`ions`, charge 1, density 2;
 `--mass ions=M` makes them a mobile species at rest). The instability grows from a random magnetic seed, the same in
 every run with the same `--seed-rng` (the full code's draws): in 1D 64 B_z modes of amplitude `--seed` (default 1e-6)
-with random phases; in 2D and 3D 32 divergence-free modes with integer wave numbers up to 4 per axis. Defaults: 1D
-128 cells over 12.8 (dx 0.1, dt 0.09, 500 steps); 2D and 3D 32 cells per axis over 6.4 (600 steps); 2 vertices per
-cell and axis.
+with random phases; in 2D and 3D 32 divergence-free modes with integer wave numbers up to 4 per axis. In a larger box
+those waves get longer and the filaments grow late or not at all: `--seed-modes M --seed-shortest W` draws M modes with
+no wave shorter than W along any axis instead, the same kind of seed in a box of any size (rms B = A sqrt(M / 3)).
+Defaults: 1D 128 cells over 12.8 (dx 0.1, dt 0.09, 500 steps); 2D and 3D 32 cells per axis over 6.4 (600 steps); 2
+vertices per cell and axis.
 
 **Fadeev** (`--problem fadeev`, 2D, 3D; the paper's P22 and R3D): a chain of magnetic islands, A_z = -B0 lam ln[cosh(y'
 / lam) + eps cos(x / lam)] (Fadeev et al. 1965), carried by cold pair sheets of density n F, F = (1 - eps^2) / (cosh +
@@ -114,11 +116,11 @@ species together, so every run starts neutral. A Fadeev sheet's drift follows it
 | `--engine sic\|pic`, `--order N` | SIC orders 0..4 in 1D, 0..2 in 2D and 3D; PIC orders 1..2 |
 | `--gather sameshape\|galerkin` | field interpolation: order N along every axis at the field's own position (default; the full code's SAMESHAPE, every run of the SIC paper), or order N - 1 along a field's half-cell axes (Galerkin) |
 | `--vpc N`, `--ppc N`, `--curved` | SIC vertices per cell and axis; PIC particles per cell (a square in 2D, a cube in 3D; default 4, 3D 8); 1D SIC quadratic elements (an extra midpoint vertex per element), orders 1..4 |
-| `--refine L`, `--max-vertices N` | split SIC edges longer than L cells (0: off); the run ends normally when a species reaches N vertices (default 2M, Fadeev: the decks', see above; the initial mesh above it is an error) |
+| `--refine L`, `--refine-passes N`, `--max-vertices N` | split SIC edges longer than L cells (0: off), in at most N passes per species and step (default 0: until no edge is too long); the run ends normally when a species reaches N vertices (default 2M, Fadeev: the decks', see above; the initial mesh above it is an error) |
 | `--charge NAME=Z`, `--mass NAME=M` | species charge and mass (above) |
 | `--u UX,UY,UZ` | Weibel beam momenta |
 | `--b0 --lambda --eps --kick --guide --bg --islands` | Fadeev parameters |
-| `--seed A`, `--seed-rng R` | random B seed amplitude and generator |
+| `--seed A`, `--seed-rng R`, `--seed-modes M`, `--seed-shortest W` | random B seed: amplitude and generator; number of modes and, in 2D and 3D, their shortest wave along an axis (c/w_p; default: a number of waves per box length) |
 | `--diag-every N`, `--fields-every N`, `--sort-every N`, `--no-snapshot` | history sampling (0: final only; a sample costs a density deposit and a few reductions); field dumps; Morton re-sort interval (0: at the start only); skip the final CSVs |
 | `--render-every N`, `--render-substeps K`, `--render-scale S`, `--render-window U0,U1,V0,V1`, `--render NAME,...`, `--render-smooth` | density images: 2D exact, 3D columns (below) |
 | `--render-axis x\|y\|z`, `--render-slab W0,W1` | 3D: the view axis (default z) and the slab along it (default the box) |
@@ -186,12 +188,12 @@ last). Everything in plasma units. Every file is closed explicitly: a failed wri
 
 | File | Lines | Contents |
 |---|---|---|
-| `src/sic.hpp` | 433 | units, types (positions as integer cell + offset, vertices, elements, a species' mesh, fields, options and species), B-splines and the window basis (compile-time tables in constant memory), gather and Boris push, the refinement vote, the functions of each file, the time step |
+| `src/sic.hpp` | 436 | units, types (positions as integer cell + offset, vertices, elements, a species' mesh, fields, options and species), B-splines and the window basis (compile-time tables in constant memory), gather and Boris push, the refinement vote, the functions of each file, the time step |
 | `src/deposit.cu` | 1182 | the exact element deposit (signed corners, simplex moments, bisection into pieces; consecutive blocks spread over the element list), curved 1D elements, PIC particles (fused push and deposit), the fold at walls, 3D column images, phase-space images |
-| `src/mesh.cu` | 498 | a species' initial lattice or particles (with the Fadeev profile), the Morton sort (by path class within blocks), refinement |
-| `src/fields.cu` | 313 | the vertex push, the Yee update, the diagnostics (energies, momentum, spectra), the problems' initial magnetic fields |
-| `src/main.cu` | 916 | options and the two problems, the loop, output (history, field and mesh dumps, density images, phase-space frames, spectra, snapshot) |
-| `tests/test.cu` | 1766 | tests against independent references (below) |
+| `src/mesh.cu` | 499 | a species' initial lattice or particles (with the Fadeev profile), the Morton sort (by path class within blocks), refinement |
+| `src/fields.cu` | 315 | the vertex push, the Yee update, the diagnostics (energies, momentum, spectra), the problems' initial magnetic fields |
+| `src/main.cu` | 931 | options and the two problems, the loop, output (history, field and mesh dumps, density images, phase-space frames, spectra, snapshot) |
+| `tests/test.cu` | 1814 | tests against independent references (below) |
 | `tools/view.py` | 77 | a quick look at a run: history.csv plotted, density frames as PNGs (Python, numpy, matplotlib) |
 
 A reading order:
@@ -272,6 +274,10 @@ bisected when every element around it voted for it, so the mesh stays conforming
 longest edge always qualifies; passes repeat until no edge is too long, a later pass voting only the elements that
 can have changed). Refinement runs at the start of a step. New vertices interpolate the positions at both time levels (the density
 at either level is unchanged) and the momentum. Curved 1D elements are split at their parameter midpoint.
+With `--refine-passes 1` each species gets one pass per step and the rest waits for the next step: every pass leaves a
+conforming mesh, so a version on several GPUs needs no global check of whether an edge is still too long. R3D, 64 steps:
+4 passes a step instead of 41 on average (up to 88); energies within 0.04%, the fields within 0.2% (step 56; edges of 1.4
+instead of 2 cells change them by 1 to 4%, step 28), 22% fewer vertices, the longest edge 5.5 cells instead of 2.5.
 
 **Order in memory**: vertices and elements are sorted by the Morton order of their cells at the start, every
 `--sort-every` steps, and whenever refinement has grown the mesh by an eighth (`--sort-every 0`: neither). Within
@@ -325,21 +331,22 @@ conductor's surface charge is not evolved).
 `make build/test build/test-single`, then run both on a GPU, `./build/test` and `./build/test-single` (seconds each;
 they also run the program built next to them, in scratch directories under /tmp that they remove). Each check prints
 PASS or FAIL and its measured value; a run ends with "ALL PASSED: 0 failure(s)". A status bit set on the GPU or a NaN
-error fails a test. 149 checks in each precision:
+error fails a test. 165 checks in each precision:
 - **density moments** of random elements of every size against an exact oracle (B-splines reproduce polynomials up
   to their order; the simplex means come from barycentric expansion, independent of the deposit code);
 - **additivity**: an element deposits exactly what its 2^(3D) material sub-elements deposit, cut configurations
   against pieces with fewer cuts;
 - **charge continuity** for straight and curved elements, and a PIC particle against a collapsed SIC element;
-- **refinement**: edge lengths, conformity (every face shared by two elements), density and momentum unchanged;
+- **refinement**: edge lengths, conformity (every face shared by two elements), density and momentum unchanged, also
+  after a single pass;
 - **the field solver**: the vacuum Yee dispersion, and Langmuir oscillations with Gauss's law, for SIC and PIC,
   refined, curved and walled runs, stepped by `step()` with re-sorts; the plasma frequency w^2 = n Z^2 / M for other
   charges and masses and with cells of dx = 0.25 c/w_p;
 - **Weibel growth** of cold beams (1D, k = 4, u = +-0.2, a velocity seed): 0.999 of the cold-fluid rate for SIC CIC
   and TSC and PIC;
-- **the problems' initial fields**: div B = 0 for the random seeds and the Fadeev field; the initial magnetic energies
-  of W1D, P22 and R3D equal the full code's; the Fadeev sheets' current = curl B to the profile's dx^2 (0.25% at dx
-  0.13);
+- **the problems' initial fields**: div B = 0 for the random seeds and the Fadeev field; a seed with a shortest wave has
+  nothing shorter and the expected rms B; the initial magnetic energies of W1D, P22 and R3D equal the full code's; the
+  Fadeev sheets' current = curl B to the profile's dx^2 (0.25% at dx 0.13);
 - **walls**: an element or particle near a wall deposits what it and its mirror image deposit in a periodic box twice
   as tall;
 - **images**: a uniform species draws its density in every pixel (electrons and positive species, flat and smooth,

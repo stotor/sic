@@ -33,11 +33,14 @@ const char* usage =
     "  --vpc N  --ppc N  --curved     SIC vertices per cell and axis; PIC particles per cell (a square, a cube);\n"
     "                                 quadratic 1D SIC elements\n"
     "  --refine L  --max-vertices N   split SIC edges longer than L cells; the run ends when a species reaches N\n"
+    "  --refine-passes N              at most N passes of splits per species and step (0: until no edge is too long)\n"
     "  --charge NAME=Z  --mass NAME=M charge (e), mass (m_e; inf: immobile) of each species whose name contains NAME\n"
     "  weibel: --u UX,UY,UZ           beam momenta +-u\n"
     "  fadeev: --b0 B --lambda L --eps E --kick K --guide G --bg N --islands N\n"
     "  --seed A  --seed-rng R         random B seed amplitude and generator (weibel 1e-6, fadeev 3D 1e-2; 2D fadeev:\n"
     "                                 none, with --seed 32 modes up to |k| = 3 per axis)\n"
+    "  --seed-modes M  --seed-shortest W   2D, 3D: M modes, no wave shorter than W (c/w_p) along any axis: the same\n"
+    "                                 kind of seed in a box of any size (default: up to 4 waves per box length)\n"
     "  --diag-every N --fields-every N --sort-every N --no-snapshot --output NEW_DIRECTORY\n"
     "  --render-every N --render-substeps K --render-scale S --render-window U0,U1,V0,V1 --render NAME,...\n"
     "  --render-smooth                density images every N steps, K per step, S pixels per cell: 2D exact pixel\n"
@@ -138,6 +141,8 @@ Options parse(int argc, char** argv) {
     Options o;
     int nx = 0, vpc = 0, steps = -1;  // (0, -1: the problem's)
     double L[3] = {0, 0, 0}, dt = 0, u[3] = {.1, .5, 0}, bg = NAN, seed = NAN;
+    int seed_modes = 0;  // (0: the problem's)
+    double seed_shortest = 0;
     long long seed_rng = -1;
     bool given[2] = {false, false};  // --refine, --max-vertices (else the problem's)
     bool axis_given = false, slab_given = false;  // (3D only)
@@ -194,6 +199,9 @@ Options parse(int argc, char** argv) {
         else if (arg == "--vpc") vpc = int(integer(v));
         else if (arg == "--ppc") o.ppc = int(integer(v));
         else if (arg == "--refine") o.refine = Real(real(v)), given[0] = true;
+        else if (arg == "--seed-modes") seed_modes = int(integer(v));
+        else if (arg == "--seed-shortest") seed_shortest = real(v);
+        else if (arg == "--refine-passes") o.refine_passes = int(integer(v));
         else if (arg == "--max-vertices") o.max_vertices = std::size_t(integer(v)), given[1] = true;
         else if (arg == "--charge" || arg == "--mass") {
             const std::size_t eq = v.find('=');
@@ -271,6 +279,9 @@ Options parse(int argc, char** argv) {
         o.seed.amplitude = seed;
     }
     if (seed_rng >= 0) o.seed.rng = seed_rng;
+    if (seed_modes < 0 || !(seed_shortest >= 0)) throw std::runtime_error("seed-modes, seed-shortest: numbers > 0");
+    if (seed_modes) o.seed.modes = seed_modes;
+    o.seed.shortest = seed_shortest;
     for (const Override& r : overrides) {
         bool found = false;
         for (Species& s : o.species)
@@ -319,6 +330,9 @@ Options parse(int argc, char** argv) {
     if (!o.pic && cells * std::pow(o.vpc, D) * (D == 3 ? 6 : D) > double(max_elements))
         throw std::runtime_error("at most 2e8 elements");
     if (!(o.refine >= 0) || (o.pic && o.refine > 0)) throw std::runtime_error("refine: a length >= 0, SIC only");
+    if (o.refine_passes < 0) throw std::runtime_error("refine-passes: a number >= 0");
+    if (o.seed.shortest > 0 && (D == 1 || o.seed.shortest < 2 * o.dx || o.seed.shortest > *std::max_element(o.L, o.L + D)))
+        throw std::runtime_error("seed-shortest: 2D and 3D, from 2 cells to the box's longest side");
     for (const Species& s : o.species) {  // the charge initial_mesh stores (an element's or a particle's), and q/m
         const double share = o.pic ? 1.0 / o.ppc : std::pow(1.0 / o.vpc, D) / (D == 1 ? 1 : D == 2 ? 2 : 6);
         const Real q = Real(s.charge * s.density * o.dx * o.dx * share), qm = Real(s.charge / s.mass);
@@ -711,10 +725,11 @@ void write_parameters(const Options& o) {
     p << "problem=" << o.problem << "\nengine=" << (o.pic ? "pic" : "sic") << "\ndim=" << g.dim << "\norder=" << g.order
       << "\nnx=" << g.n[0] << "\nny=" << g.n[1] << "\nnz=" << g.n[2] << "\nlx=" << o.L[0] << "\nly=" << o.L[1]
       << "\nlz=" << o.L[2] << "\ndx=" << o.dx << "\ndt=" << g.dt * o.dx << "\nsteps=" << o.steps << "\nvpc=" << o.vpc
-      << "\nppc=" << o.ppc << "\ncurved=" << o.curved << "\nrefine=" << o.refine << "\nmax_vertices=" << o.max_vertices
+      << "\nppc=" << o.ppc << "\ncurved=" << o.curved << "\nrefine=" << o.refine
+      << "\nrefine_passes=" << o.refine_passes << "\nmax_vertices=" << o.max_vertices
       << "\ngather=" << (g.galerkin ? "galerkin" : "sameshape") << "\nwall_x=" << g.wall[0] << "\nwall_y=" << g.wall[1]
       << "\nwall_z=" << g.wall[2]
-      << "\nseed=" << o.seed.amplitude << ' ' << o.seed.modes << ' ' << o.seed.kmax << ' ' << o.seed.rng
+      << "\nseed=" << o.seed.amplitude << ' ' << o.seed.modes << ' ' << o.seed.kmax << ' ' << o.seed.rng << ' ' << o.seed.shortest
       << "\ndiag_every=" << o.diag_every << "\nfields_every=" << o.fields_every << "\nsort_every=" << o.sort_every
       << "\nprecision=" << 8 * sizeof(Real) << "\nrender_every=" << o.render_every << "\nrender_substeps="
       << o.render_substeps << "\nrender_scale=" << o.render_scale << "\nrender_smooth=" << o.render_smooth

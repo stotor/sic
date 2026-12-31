@@ -223,8 +223,9 @@ double fadeev_Az(const Options& o, double x, double y) {
 }
 // Random seed modes, the full code's draws (the same field in every run with the same rng). 1D (sic_seed_bz): B_z
 // modes m = 1..M along x with random phases. 2D and 3D (sic_seed_b): M modes with integer wave numbers in [-K, K]
-// along the active axes (not all zero), random unit directions e of the vector potential a = A / |k| e cos(k.x + ph),
-// so a mode's B = curl a has amplitude A |sin(e, k)|; B is the discrete curl of a on the cell edges (div B = 0).
+// along the active axes (not all zero; K = L / shortest per axis if the seed sets its shortest wave), random unit
+// directions e of the vector potential a = A / |k| e cos(k.x + ph), so a mode's B = curl a has amplitude
+// A |sin(e, k)|; B is the discrete curl of a on the cell edges (div B = 0).
 void seed_modes(const Options& o, std::vector<double> (&b)[3]) {
     const Seed& s = o.seed;
     const int D = o.g.dim, n[3] = {o.g.n[0], o.g.n[1], o.g.n[2]};
@@ -240,14 +241,15 @@ void seed_modes(const Options& o, std::vector<double> (&b)[3]) {
                 b[2][i] += A * std::cos(2 * M_PI * m * ((i + .5) * h[0]) / o.L[0] + phase[m]);  // (half a cell up)
         return;
     }
-    std::uniform_int_distribution<int> kd(-s.kmax, s.kmax);
+    int K[3] = {s.kmax, s.kmax, s.kmax};
+    for (int d = 0; d < D && s.shortest > 0; ++d) K[d] = int(o.L[d] / s.shortest * (1 + 1e-9));
     std::uniform_real_distribution<double> u(0, 1);
     struct Mode { double k[3], e[3], a, phase; };
     std::vector<Mode> modes(s.modes);
     for (Mode& m : modes) {
         int k[3] = {0, 0, 0};
         while (k[0] == 0 && k[1] == 0 && k[2] == 0)
-            for (int d = 0; d < D; ++d) k[d] = kd(rng);
+            for (int d = 0; d < D; ++d) k[d] = std::uniform_int_distribution<int>(-K[d], K[d])(rng);
         double kk = 0;
         for (int d = 0; d < 3; ++d) {
             m.k[d] = 2 * M_PI * k[d] / o.L[d];

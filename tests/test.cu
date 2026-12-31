@@ -294,10 +294,12 @@ template<int D, int N> void point_is_collapsed_simplex() {
 }
 // 5. Refinement of a deformed lattice: all edges within the limit, every face shared by exactly two elements (periodic
 // box), and the same density at both time levels as before (the subdivision is exact).
-template<int D> void refinement(int order) {
+// With passes > 0 one call stops early: the same checks but the limit, and the calls that follow reach it.
+template<int D> void refinement(int order, int passes = 0) {
     Options o;
     o.g = grid(D, 8, order);
     o.refine = Real(.6);
+    o.refine_passes = passes;
     Mesh<D> m = initial_mesh<D>(o, Species{});
     thrust::host_vector<Vertex<D>> v = m.vertex;
     for (auto& p : v)
@@ -372,8 +374,8 @@ template<int D> void refinement(int order) {
     bool conforming = true;
     for (auto& face : faces) conforming = conforming && face.second == 2;
     char what[96];
-    std::snprintf(what, sizeof what, "%dD refinement: %zu elements, edges <= limit", D, el.size());
-    expect(longest <= o.refine * (1 + 1e-6), what, longest);
+    std::snprintf(what, sizeof what, "%dD refinement: %zu elements, edges %s limit", D, el.size(), passes ? "still over the" : "<=");
+    expect((longest <= o.refine * (1 + 1e-6)) == !passes, what, longest);
     std::snprintf(what, sizeof what, "%dD refinement: every face shared by two elements", D);
     expect(conforming, what);
     std::snprintf(what, sizeof what, "%dD refinement: density unchanged at both time levels", D);
@@ -383,6 +385,12 @@ template<int D> void refinement(int order) {
     for (int c = 0; c < 3; ++c) drift = worse(drift, std::fabs(p1[c] - p0[c]) / scale);
     std::snprintf(what, sizeof what, "%dD refinement: momentum unchanged (midpoints interpolate it)", D);
     expect(drift < tol, what, drift);
+    if (!passes) return;
+    int calls = 1;
+    while (refine(m, o, w)) ++calls;
+    o.refine_passes = 0;
+    std::snprintf(what, sizeof what, "%dD refinement: nothing left to split after %d calls of %d", D, calls, passes);
+    expect(refine(m, o, w) == 0, what);
 }
 // 6. A vacuum standing wave E_y = sin(k x): exactly cos(omega n dt) sin(k x), Yee: sin(omega dt / 2) = dt sin(k/2).
 template<int D> void vacuum_wave() {
@@ -692,6 +700,46 @@ template<int D> void seed_divergence() {
     std::snprintf(what, sizeof what, "%dD random B seed: div B = 0 (relative to the rms B)", D);
     expect(divergence(f, o.g) / field < (sizeof(Real) == 8 ? 1e-12 : 1e-5) && field > 0, what,
            divergence(f, o.g) / field);
+}
+// A seed with a shortest wave: none shorter along any side of an uneven box (the Fourier sums of every line of cells
+// beyond it), and the rms B that so many modes should have (each: amplitude A |sin(e, k)|).
+template<int D> void seed_shortest() {
+    Options o;
+    o.problem = "weibel";
+    o.g = grid(D, 16, 1);
+    o.g.n[0] = 32;
+    o.dx = .2;
+    for (int d = 0; d < 3; ++d) o.L[d] = d < D ? o.g.n[d] * o.dx : o.dx;
+    o.seed = Seed{1e-3, 64, 0, 1, .8};  // 4 cells: 8 waves along x, 4 along the other sides
+    Fields f(o.g);
+    initial_fields(o, f);
+    double total = 0, shorter = 0;
+    for (int c = 0; c < 3; ++c) {
+        const thrust::host_vector<Real> b = f.b[c];
+        for (Real v : b) total += double(v) * v;
+        for (int d = 0, stride = 1; d < D; stride *= o.g.n[d], ++d) {
+            const int n = o.g.n[d];
+            for (int m = n / 4 + 1; m <= n / 2; ++m)
+                for (int id = 0; id < o.g.cells(); ++id) {
+                    if (id / stride % n) continue;  // (the first cell of each line along d)
+                    double re = 0, im = 0;
+                    for (int i = 0; i < n; ++i) {
+                        re += b[id + i * stride] * std::cos(2 * M_PI * m * i / n);
+                        im += b[id + i * stride] * std::sin(2 * M_PI * m * i / n);
+                    }
+                    shorter += 2 * (re * re + im * im) / n;
+                }
+        }
+    }
+    char what[96];
+    std::snprintf(what, sizeof what, "%dD random B seed, shortest wave 4 cells: div B = 0", D);
+    expect(divergence(f, o.g) / std::sqrt(total / o.g.cells()) < (sizeof(Real) == 8 ? 1e-12 : 1e-5), what,
+           divergence(f, o.g) / std::sqrt(total / o.g.cells()));
+    std::snprintf(what, sizeof what, "%dD random B seed, shortest wave 4 cells: nothing shorter (rms)", D);
+    expect(std::sqrt(shorter / total) < (sizeof(Real) == 8 ? 1e-12 : 1e-5), what, std::sqrt(shorter / total));
+    const double rms = std::sqrt(total / o.g.cells()) / (o.seed.amplitude * o.dx * std::sqrt(o.seed.modes / 3.));
+    std::snprintf(what, sizeof what, "%dD random B seed, shortest wave 4 cells: rms B / (A sqrt(M / 3))", D);
+    expect(rms > .8 && rms < 1.15, what, rms);
 }
 void fadeev_state(bool pic) {
     Options o;
@@ -1736,7 +1784,7 @@ int main(int, char** argv) {
     continuity<1, 1>(true); continuity<1, 3>(true);
     point_is_collapsed_simplex<1, 2>(); point_is_collapsed_simplex<2, 1>();
     point_is_collapsed_simplex<3, 1>(); point_is_collapsed_simplex<3, 2>();
-    refinement<2>(1); refinement<3>(1); refinement<2>(2); refinement<3>(2);
+    refinement<2>(1); refinement<3>(1); refinement<2>(2); refinement<3>(2); refinement<2>(1, 1); refinement<3>(1, 1);
     vacuum_wave<1>(); vacuum_wave<2>(); vacuum_wave<3>();
     langmuir<1>(false, 1); langmuir<1>(false, 3, true, true); langmuir<1>(true, 2);
     langmuir<1>(false, 2, false, false, true);
@@ -1751,7 +1799,7 @@ int main(int, char** argv) {
     langmuir<1>(true, 2, false, false, false, 1, 4); langmuir<2>(false, 1, false, true, false, -1, 1, .25);
     langmuir<3>(true, 1, false, false, false, -1, 1, .25);
     weibel_growth(false, 1); weibel_growth(false, 2); weibel_growth(true, 2);
-    seed_divergence<2>(); seed_divergence<3>(); fadeev_state(false); fadeev_state(true); initial_energies();
+    seed_divergence<2>(); seed_divergence<3>(); seed_shortest<2>(); seed_shortest<3>(); fadeev_state(false); fadeev_state(true); initial_energies();
     columns();
     phase_images();
     diagnostic_sums();
