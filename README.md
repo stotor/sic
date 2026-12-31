@@ -71,7 +71,8 @@ On a shared machine run it through the scheduler (e.g. `srun --gres=gpu:1 ./buil
 **Units.** Plasma units: c = epsilon_0 = m_e = e = 1, lengths in c/w_p and times in 1/w_p of density n0 = 1 (so a
 species of density n, charge Z and mass M has w_p^2 = n Z^2 / M). Momenta are u = gamma v / c. The box is set in
 these units and `--nx` sets the resolution; cells are cubes (dx = Lx / nx; the other axes need a whole number of
-cells). The default time step is 0.9 dx / sqrt(dim) (`--dt` in 1/w_p, at most 0.95 dx / sqrt(dim)).
+cells). The default time step is 0.9 dx / sqrt(dim) (`--dt` in 1/w_p, at most 0.95 dx / sqrt(dim)). SCALING.md has sizes
+for versions of the code on many GPUs (a plan, not run).
 
 **Weibel** (`--problem weibel`, 1D, 2D, 3D; the paper's W1D and W3D): two cold electron beams `beam1`, `beam2` of
 density 1 each with momenta +-u (`--u`, default (0.1, 0.5, 0)) through immobile ions (`ions`, charge 1, density 2;
@@ -116,8 +117,9 @@ near s = R the wave's second half almost cancels the star's field; there the wav
   t = 1.45 R (the wave has reached the far layer); refinement 2 cells with at most 8M vertices per species. In single
   precision on an RTX 3090 Ti: 14M vertices at the end, 25 s, 9.8 GiB. R 30 reaches the 8M at t = 1.1 R;
   `--refine 4 --max-vertices 12000000` takes it to the end (about 22M vertices, 4 minutes, 12 GiB).
-- For scaling studies raise `--radius` (the default `--nx` keeps the cell size). The load is uneven by nature: no plasma
-  behind the star, and the refinement gathers where the wave breaks.
+- For scaling studies raise `--nx` at the same `--radius` and stop at half the run (`--steps`; sizes: SCALING.md): up to
+  there one GPU's share of the mesh was about the same at every size tried. A bigger star runs out of memory sooner. The
+  load is uneven by nature: no plasma behind the star, and the refinement gathers where the wave breaks.
 
 **Wind** (`--problem wind`, 2D, 3D): a magnetized star at rest in a cold pair wind that carries a magnetic field, as in
 the double pulsar, where one pulsar's wind blows on the other's magnetosphere (a pulsar's wind is much faster than the
@@ -139,8 +141,9 @@ default here, and the star does not spin).
 - Defaults: R 6, cells of 0.5 c/w_p (96 x 80 x 80; 2D: 0.1, 960 x 540), dt 0.4 dx / sqrt(dim), until t = 3.5 R (2D: 4.5
   R), refinement 2 cells with at most 8M vertices per species. In single precision on an RTX 3090 Ti: 17M vertices at
   the end, 36 s, 7.5 GiB (2D: 13M, 10 s, 2.6 GiB).
-- For scaling studies raise `--radius` and `--nx` together. The load is uneven by nature: the refinement gathers in the
-  sheet where the wind meets the star's field and in the tail behind it.
+- For scaling studies raise `--nx` at the same `--radius` and stop at half the run, as for the quake (sizes:
+  SCALING.md). The load is uneven by nature: the refinement gathers in the sheet where the wind meets the star's field
+  and in the tail behind it.
 
 **Species: charge and mass.** `--charge NAME=Z` and `--mass NAME=M` set the charge (in e) and mass (in m_e) of every
 species whose name contains NAME, after the problem has made them: `--mass positrons=25` turns both Fadeev positron
