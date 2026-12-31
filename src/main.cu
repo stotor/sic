@@ -1,4 +1,4 @@
-// main.cu - the options and the two problems, the time loop and the output (history, field dumps, density images).
+// main.cu - the options and the four problems, the time loop and the output (history, field dumps, density images).
 #include "sic.hpp"
 #include <cuda_fp16.h>
 #include <thrust/fill.h>
@@ -22,11 +22,12 @@ using namespace sic;
 namespace {
 const char* usage =
     "SIC / PIC on the GPU in 1D, 2D, 3D: cold species, plasma units (c/w_p and 1/w_p of density 1; e, m_e).\n"
-    "  --problem weibel|fadeev  --dim 1|2|3 (fadeev: 2, 3)\n"
+    "  --problem weibel|fadeev|quake|wind  --dim 1|2|3 (fadeev, wind: 2, 3; quake: 3)\n"
     "  --nx N                         cells along x (the other axes: their box length over the same cell size)\n"
     "  --lx L --ly L --lz L           box, c/w_p (weibel: 12.8 in 1D, 6.4 per axis in 2D and 3D; fadeev: 2 pi lam\n"
-    "                                 per island along x, --ly 4 pi lam, --lz pi lam)\n"
-    "  --steps N  --dt DT             dt in 1/w_p (default 0.9 dx / sqrt(dim)), dt / dx <= 0.95 / sqrt(dim)\n"
+    "                                 per island along x, --ly 4 pi lam, --lz pi lam; quake: a cube of 2.2 radii;\n"
+    "                                 wind: 8 x 6.67 x 6.67 radii, 2D 16 x 9)\n"
+    "  --steps N  --dt DT             dt in 1/w_p (default 0.9 dx / sqrt(dim); quake, wind: 0.4), dt / dx <= 0.95 / sqrt(dim)\n"
     "  --engine sic|pic  --order N    SIC: 0..4 (1D), 0..2 (2D, 3D); PIC: 1..2\n"
     "  --gather sameshape|galerkin    field interpolation: order N on every axis (default, the paper's runs) or\n"
     "                                 order N - 1 along a field's half-cell axes\n"
@@ -37,6 +38,11 @@ const char* usage =
     "  --charge NAME=Z  --mass NAME=M charge (e), mass (m_e; inf: immobile) of each species whose name contains NAME\n"
     "  weibel: --u UX,UY,UZ           beam momenta +-u\n"
     "  fadeev: --b0 B --lambda L --eps E --kick K --guide G --bg N --islands N\n"
+    "  quake: --radius R --sigma S    the distance R (c/w_p) where the density is 1 and the star's field sqrt(S)\n"
+    "         --amp A --wave W --patch DEG  the wave at R: over the star's field, its length / R; the patch's width\n"
+    "  wind: --radius R --flow U --b0 B  the star's size: the distance (c/w_p) where the wind stops; the wind's momentum\n"
+    "                                 along x, its field along y (< 0: along the star's field where they meet)\n"
+    "  --smooth N                     N passes of (1 2 1) / 4 over the current, each step (default 0, wind: 4)\n"
     "  --seed A  --seed-rng R         random B seed amplitude and generator (weibel 1e-6, fadeev 3D 1e-2; 2D fadeev:\n"
     "                                 none, with --seed 32 modes up to |k| = 3 per axis)\n"
     "  --seed-modes M  --seed-shortest W   2D, 3D: M modes, no wave shorter than W (c/w_p) along any axis: the same\n"
@@ -60,6 +66,10 @@ struct Override { std::string name; double value; bool mass; };
 // along z, each species carrying half of its chain's current J_z = (B0/lam) F; 2D (P22): sheet_electrons and
 // sheet_positrons in the chain at Ly/2 between walls in y, with a uniform background bg_electrons, bg_positrons;
 // 3D (R3D): sheet1_* (y = Ly/4, +J_z) and sheet2_* (3 Ly/4, -J_z), periodic, a random seed, no background.
+// Quake (3D): a magnetized star in a cold pair plasma at rest; the ground on its +x side moves up and down once, and the
+// wave it sends out steepens and breaks near the distance r, where the star's field has become as weak as the wave.
+// Wind (2D, 3D): a magnetized star at rest in a cold pair wind that streams past it and carries a field across: opposite
+// to the star's where they meet (the two join there: the star is open) or, with b0 < 0, along it (the star is closed).
 void set_problem(Options& o, const double* L, int& nx, int& vpc, int& steps, const double* u, double bg,
                  const bool* given) {
     const int D = o.g.dim;
@@ -75,7 +85,50 @@ void set_problem(Options& o, const double* L, int& nx, int& vpc, int& steps, con
         o.species = {beam1, beam2, ions};
         return;
     }
-    if (o.problem != "fadeev") throw std::runtime_error("problem: weibel or fadeev");
+    if (o.problem == "quake") {
+        const Quake& q = o.quake;
+        if (D != 3) throw std::runtime_error("quake: dim 3");
+        if (!(q.r > 0 && q.sigma > 0 && q.wave > 0 && q.patch > 0)) throw std::runtime_error("quake: radius, sigma, wave, patch > 0");
+        if (L[0] > 0 || L[1] > 0 || L[2] > 0) throw std::runtime_error("quake: the box is a cube of 2.2 radii");
+        for (double& side : o.L) side = q.side * q.r;
+        nx = nx ? nx : int(std::lround(o.L[0] / .5));
+        vpc = vpc ? vpc : 1;
+        if (!given[0] && !o.pic) o.refine = 2;
+        if (!given[1]) o.max_vertices = 8000000;
+        for (double charge : {-1., 1.}) {
+            Species s{charge < 0 ? "electrons" : "positrons", charge, 1, .5};
+            s.star = 1;
+            o.species.push_back(s);
+        }
+        return;
+    }
+    if (o.problem == "wind") {
+        Wind& w = o.wind;
+        if (D < 2) throw std::runtime_error("wind: dim 2 or 3");
+        if (!(w.r > 0 && w.u > 0)) throw std::runtime_error("wind: radius, flow > 0");
+        w.dim = D;
+        if (D == 2) w.side[0] = 16, w.side[1] = 9, w.center[0] = 7;
+        for (int d = 0; d < D; ++d) {
+            if (L[d] > 0) w.side[d] = L[d] / w.r;
+            o.L[d] = w.side[d] * w.r;
+            if (d > 0) w.center[d] = w.side[d] / 2;
+            if (w.side[d] < (d ? 4 : w.center[0] + 2)) throw std::runtime_error("wind: the box is too small for the star");
+        }
+        nx = nx ? nx : D == 2 ? 960 : 96;
+        vpc = vpc ? vpc : 1;
+        if (!given[0] && !o.pic) o.refine = 2;
+        if (!given[1]) o.max_vertices = 8000000;
+        o.seed = Seed{3e-3, 32, 4, 1};
+        for (int part : {2, 3})
+            for (double charge : {-1., 1.}) {
+                Species s{std::string(part == 2 ? "wind" : "star") + (charge < 0 ? "_electrons" : "_positrons"), charge};
+                s.star = part;
+                if (part == 2) s.u[0] = w.u;
+                o.species.push_back(s);
+            }
+        return;
+    }
+    if (o.problem != "fadeev") throw std::runtime_error("problem: weibel, fadeev, quake or wind");
     Fadeev& p = o.fadeev;
     if (D < 2) throw std::runtime_error("fadeev: dim 2 or 3");
     if (!(p.lambda > 0) || !(p.eps >= 0 && p.eps < 1) || p.islands < 1 || p.islands > 1000 ||
@@ -139,7 +192,7 @@ Pixels pixels(const Options& o) {
 
 Options parse(int argc, char** argv) {
     Options o;
-    int nx = 0, vpc = 0, steps = -1;  // (0, -1: the problem's)
+    int nx = 0, vpc = 0, steps = -1, smooth = -1;  // (0, -1: the problem's)
     double L[3] = {0, 0, 0}, dt = 0, u[3] = {.1, .5, 0}, bg = NAN, seed = NAN;
     int seed_modes = 0;  // (0: the problem's)
     double seed_shortest = 0;
@@ -210,13 +263,20 @@ Options parse(int argc, char** argv) {
             const bool mass = arg == "--mass";
             overrides.push_back({v.substr(0, eq), mass && value == "inf" ? INFINITY : real(value), mass});
         } else if (arg == "--u") { const auto x = list(v, 3); for (int c = 0; c < 3; ++c) u[c] = x[c]; }
-        else if (arg == "--b0") o.fadeev.b0 = real(v);
+        else if (arg == "--b0") o.fadeev.b0 = o.wind.b0 = real(v);
+        else if (arg == "--flow") o.wind.u = real(v);
+        else if (arg == "--smooth") smooth = int(integer(v));
         else if (arg == "--lambda") o.fadeev.lambda = real(v);
         else if (arg == "--eps") o.fadeev.eps = real(v);
         else if (arg == "--kick") o.fadeev.kick = real(v);
         else if (arg == "--guide") o.fadeev.guide = real(v);
         else if (arg == "--bg") bg = real(v);
         else if (arg == "--islands") o.fadeev.islands = int(integer(v));
+        else if (arg == "--radius") o.quake.r = o.wind.r = real(v);
+        else if (arg == "--sigma") o.quake.sigma = real(v);
+        else if (arg == "--amp") o.quake.amp = real(v);
+        else if (arg == "--wave") o.quake.wave = real(v);
+        else if (arg == "--patch") o.quake.patch = real(v);
         else if (arg == "--seed") seed = real(v);
         else if (arg == "--seed-rng") seed_rng = integer(v);
         else if (arg == "--diag-every") o.diag_every = int(integer(v));
@@ -315,8 +375,15 @@ Options parse(int argc, char** argv) {
     }
     // A point of a curved element moves up to 5/4 of its control points' largest move; the deposit takes moves below
     // a cell. (Tiny steps would overflow q / dt in single precision.)
-    if (dt == 0) dt = .9 * o.dx / std::sqrt(double(D));
+    const bool quake = o.problem == "quake", wind = o.problem == "wind";
+    if (dt == 0) dt = (quake || wind ? .4 : .9) * o.dx / std::sqrt(double(D));
     o.g.dt = Real(dt / o.dx);
+    if (quake) o.quake.cell = o.dx / o.quake.r;
+    if (wind) o.wind.cell = o.dx / o.wind.r;
+    if (o.steps < 0)  // (the quake: until the wave reaches the edge; the wind: until it has passed the star)
+        o.steps = int(std::ceil((quake ? 1.45 * o.quake.r : (D == 2 ? 4.5 : 3.5) * o.wind.r) / dt));
+    o.smooth = smooth >= 0 ? smooth : wind ? 4 : 0;
+    if (o.smooth > 64 || (o.smooth > 0 && o.g.wall[1])) throw std::runtime_error("smooth: 0..64, periodic boxes");
     const Real dt_max = Real(.95) / std::sqrt(Real(D)) / (o.curved ? Real(1.25) : Real(1));
     if (!(o.g.dt >= Real(1e-6) && o.g.dt <= dt_max))
         throw std::runtime_error("1e-6 <= dt / dx <= 0.95/sqrt(dim); curved: 0.76");
@@ -726,7 +793,7 @@ void write_parameters(const Options& o) {
       << "\nnx=" << g.n[0] << "\nny=" << g.n[1] << "\nnz=" << g.n[2] << "\nlx=" << o.L[0] << "\nly=" << o.L[1]
       << "\nlz=" << o.L[2] << "\ndx=" << o.dx << "\ndt=" << g.dt * o.dx << "\nsteps=" << o.steps << "\nvpc=" << o.vpc
       << "\nppc=" << o.ppc << "\ncurved=" << o.curved << "\nrefine=" << o.refine
-      << "\nrefine_passes=" << o.refine_passes << "\nmax_vertices=" << o.max_vertices
+      << "\nrefine_passes=" << o.refine_passes << "\nsmooth=" << o.smooth << "\nmax_vertices=" << o.max_vertices
       << "\ngather=" << (g.galerkin ? "galerkin" : "sameshape") << "\nwall_x=" << g.wall[0] << "\nwall_y=" << g.wall[1]
       << "\nwall_z=" << g.wall[2]
       << "\nseed=" << o.seed.amplitude << ' ' << o.seed.modes << ' ' << o.seed.kmax << ' ' << o.seed.rng << ' ' << o.seed.shortest
@@ -750,6 +817,13 @@ void write_parameters(const Options& o) {
         p << "fadeev=b0 " << o.fadeev.b0 << " lambda " << o.fadeev.lambda << " eps " << o.fadeev.eps << " kick "
           << o.fadeev.kick << " guide " << o.fadeev.guide << " bg " << o.fadeev.bg << " islands " << o.fadeev.islands
           << '\n';
+    if (o.problem == "quake")
+        p << "quake=radius " << o.quake.r << " sigma " << o.quake.sigma << " amp " << o.quake.amp << " wave "
+          << o.quake.wave << " patch " << o.quake.patch << '\n';
+    if (o.problem == "wind")
+        p << "wind=radius " << o.wind.r << " flow " << o.wind.u << " b0 " << o.wind.b0 << " star_field " << o.wind.field()
+          << " center " << o.wind.center[0] * o.wind.r << ' ' << o.wind.center[1] * o.wind.r << ' '
+          << (g.dim > 2 ? o.wind.center[2] * o.wind.r : 0) << '\n';
     for (const Species& s : o.species)
         p << "species=" << s.name << " charge " << s.charge << " mass " << s.mass << " density " << s.density << " u "
           << s.u[0] << ' ' << s.u[1] << ' ' << s.u[2] << " chain_y " << s.chain_y << '\n';
@@ -766,7 +840,7 @@ template<int D> void run(const Options& o) {
     for (const Species& s : o.species) {
         meshes.push_back(initial_mesh<D>(o, s));
         std::cout << "species " << s.name << ": charge " << s.charge << ", mass " << s.mass << ", density "
-                  << s.density << (s.chain_y >= 0 ? " x Fadeev profile" : "") << ", u (" << s.u[0] << ", " << s.u[1]
+                  << s.density << (s.chain_y >= 0 ? " x Fadeev profile" : s.star == 1 ? " at the quake's radius" : "") << ", u (" << s.u[0] << ", " << s.u[1]
                   << ", " << s.u[2] << "), " << meshes.back().vertex.size() << (o.pic ? " particles\n" : " vertices\n");
         if (o.refine > 0 && meshes.back().vertex.size() > o.max_vertices)
             throw std::runtime_error("the initial mesh has more vertices than --max-vertices");
@@ -778,9 +852,10 @@ template<int D> void run(const Options& o) {
     auto density = [&] {
         thrust::fill(f.rho.begin(), f.rho.end(), 0.0);
         for (const Mesh<D>& m : meshes) deposit_density(m, g, o.curved, f.rho, w);
+        if (o.smooth > 0) smooth(f.rho, g, o.smooth, w);  // (the charge that the smoothed current moves)
     };
     density();
-    const Device<double> background = f.rho;  // the fixed neutralizing background: the initial charge
+    const Device<double> background = fixed_charge(f, g);  // the neutralizing background: the initial charge (- div E)
     if (!std::filesystem::create_directory(o.output)) throw std::runtime_error("output directory exists: " + o.output);
     write_parameters(o);
     auto history = open<double>(o.output + "/history.csv");
@@ -794,7 +869,7 @@ template<int D> void run(const Options& o) {
     auto record = [&](int n) {  // (each row flushed: a cancelled run keeps its history)
         density();
         verify();  // (after the density deposit: a failure there is reported before its row)
-        const double gauss = gauss_error(f, g, background) / (o.dx * o.dx);
+        const double gauss = gauss_error(f, g, background, o.quake) / (o.dx * o.dx);
         const double electric = field_energy(f, false) * energy, magnetic = field_energy(f, true) * energy;
         std::size_t vertices = 0, elements = 0;
         std::vector<Kinetic> k(meshes.size());  // (in plasma units: energies m_e c^2, momenta m_e c)

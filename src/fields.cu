@@ -1,7 +1,9 @@
 // fields.cu - the vertex push, the Yee field update and the diagnostics.
 #include "sic.hpp"
+#include <thrust/copy.h>
 #include <thrust/functional.h>
 #include <thrust/iterator/counting_iterator.h>
+#include <thrust/transform.h>
 #include <thrust/transform_reduce.h>
 #include <algorithm>
 #include <random>
@@ -32,6 +34,7 @@ struct Node {
     }
 };
 struct FieldRW { Real *e[3], *b[3]; };
+struct Steady { const Real* b[3]; };  // a field held by a steady current (a star's; null: none)
 __global__ void k_magnetic(FieldRW f, Grid g) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k >= g.cells()) return;
@@ -43,12 +46,14 @@ __global__ void k_magnetic(FieldRW f, Grid g) {
     f.b[2][k] -= h * (dE(1, 0) - dE(0, 1));
 }
 // Also applies the conducting walls: zero tangential E on node 0 (normal B there then keeps its initial value: its
-// curl E is made of tangential E on the wall).
-__global__ void k_electric(FieldRW f, Grid g, double* jx, double* jy, double* jz) {
+// curl E is made of tangential E on the wall). The curl of a steady field is balanced by the current that holds it.
+__global__ void k_electric(FieldRW f, Steady s, Grid g, double* jx, double* jy, double* jz) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k >= g.cells()) return;
     const Node n(g, k);
-    auto dB = [&](int c, int d) { return f.b[c][k] - f.b[c][n.down[d]]; };
+    auto dB = [&](int c, int d) {
+        return f.b[c][k] - f.b[c][n.down[d]] - (s.b[c] ? s.b[c][k] - s.b[c][n.down[d]] : Real(0));
+    };
     double* j[3] = {jx, jy, jz};
     const Real curl[3] = {dB(2, 1) - dB(1, 2), dB(0, 2) - dB(2, 0), dB(1, 0) - dB(0, 1)};
     for (int c = 0; c < 3; ++c) f.e[c][k] += g.dt * (curl[c] - Real(j[c][k]));
@@ -56,6 +61,53 @@ __global__ void k_electric(FieldRW f, Grid g, double* jx, double* jy, double* jz
         if (g.wall[d] && n.i[d] == 0)
             for (int c = 0; c < 3; ++c)
                 if (c != d) f.e[c][k] = 0;
+}
+// The quake, after E's step. In the star E = -v x B: the ground moves along the radius (v: a Gaussian patch around +x,
+// up and down once, a sine in time) through the dipole field; `swing` = v B at the patch's centre now. In the layer at
+// the box's faces E and what B differs from the star's own field fade: waves leave instead of coming back.
+__global__ void k_quake(FieldRW f, Steady s, Grid g, Quake q, double swing) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= g.cells()) return;
+    const Node n(g, k);
+    double fade = 0;
+    for (int d = 0; d < 3; ++d) {
+        const double depth = 1 - fmin(double(n.i[d]), double(g.n[d] - n.i[d])) * q.cell / q.edge;
+        if (depth > 0) fade += depth * depth * depth;
+    }
+    if (fade > 0) {
+        const Real keep = Real(exp(-15 * double(g.dt) * q.cell / q.edge * fade));
+        for (int c = 0; c < 3; ++c) {
+            f.e[c][k] *= keep;
+            f.b[c][k] = s.b[c][k] + keep * (f.b[c][k] - s.b[c][k]);
+        }
+        return;
+    }
+    for (int c = 0; c < 3; ++c) {
+        double x[3], r2 = 0;  // where E_c sits, from the star's centre
+        for (int d = 0; d < 3; ++d) {
+            x[d] = (n.i[d] + (d == c ? .5 : 0)) * q.cell - q.center[d];
+            r2 += x[d] * x[d];
+        }
+        const double r = fmax(sqrt(r2), 1e-9), angle = atan2(sqrt(x[1] * x[1] + x[2] * x[2]), x[0]) * 57.29577951308232;
+        if (r >= q.star) continue;
+        const double v = exp(-angle * angle / (2 * q.patch * q.patch)) * ease(2 * r / q.star - .8);
+        const double b = fmin(pow(q.star / r, 3), 2.0);  // (the dipole along +y: r^ x B = b (z, 0, -x) / r)
+        f.e[c][k] = Real(c == 1 ? 0 : swing * v * b * (c == 0 ? -x[2] : x[0]) / r);
+    }
+}
+// div E on node k (inside units)
+struct DivE {
+    const Real* e[3];
+    __device__ double operator()(const Node& n, int k) const {
+        return double(e[0][k] - e[0][n.down[0]]) + double(e[1][k] - e[1][n.down[1]]) + double(e[2][k] - e[2][n.down[2]]);
+    }
+};
+DivE div_e(const Fields& f) { return {{ptr(f.e[0]), ptr(f.e[1]), ptr(f.e[2])}}; }
+__global__ void k_smooth(const double* from, double* to, Grid g, int axis) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= g.cells()) return;
+    const Node n(g, k);
+    to[k] = from[k] / 2 + (from[n.up[axis]] + from[n.down[axis]]) / 4;
 }
 // (gamma - 1) for a momentum u
 __device__ inline Real excess(const Real* u) {
@@ -71,25 +123,51 @@ template<int D> void push_vertices(Mesh<D>& m, const Grid& g, const Fields& f, W
     });
     check(cudaGetLastError());
 }
-void advance_fields(Fields& f, const Grid& g) {
+void advance_fields(Fields& f, const Grid& g, const Quake& q) {
     FieldRW p{{ptr(f.e[0]), ptr(f.e[1]), ptr(f.e[2])}, {ptr(f.b[0]), ptr(f.b[1]), ptr(f.b[2])}};
+    const Steady s = f.b0[0].empty() ? Steady{} : Steady{{ptr(f.b0[0]), ptr(f.b0[1]), ptr(f.b0[2])}};
     k_magnetic<<<blocks(g.cells()), threads>>>(p, g);
-    k_electric<<<blocks(g.cells()), threads>>>(p, g, ptr(f.j[0]), ptr(f.j[1]), ptr(f.j[2]));
+    k_electric<<<blocks(g.cells()), threads>>>(p, s, g, ptr(f.j[0]), ptr(f.j[1]), ptr(f.j[2]));
+    if (q.cell > 0) {
+        f.time += g.dt * q.cell;
+        const double phase = f.time < q.wave ? 2 * M_PI * f.time / q.wave : 0;
+        k_quake<<<blocks(g.cells()), threads>>>(p, s, g, q, q.amp * std::sqrt(q.sigma) / q.star * q.cell * q.r * std::sin(phase));
+    }
     k_magnetic<<<blocks(g.cells()), threads>>>(p, g);
     check(cudaGetLastError());
 }
-// max |div E - (rho - background)|, without the wall nodes (the conductor's surface charge is not evolved).
-double gauss_error(const Fields& f, const Grid& g, const Device<double>& background) {
-    const Real *ex = ptr(f.e[0]), *ey = ptr(f.e[1]), *ez = ptr(f.e[2]);
+// The current smoothed on the grid (--smooth) still conserves charge, for the charge density smoothed the same way.
+void smooth(Device<double>& a, const Grid& g, int passes, Work& w) {
+    w.line.resize(a.size());
+    for (int p = 0; p < passes * g.dim; ++p) {
+        k_smooth<<<blocks(g.cells()), threads>>>(ptr(a), ptr(w.line), g, p % g.dim);
+        a.swap(w.line);
+    }
+    check(cudaGetLastError());
+}
+Device<double> fixed_charge(const Fields& f, const Grid& grid) {
+    const Grid g = grid;
+    const DivE div = div_e(f);
+    const double* rho = ptr(f.rho);
+    Device<double> fixed(g.cells());
+    auto first = thrust::make_counting_iterator(0);
+    thrust::transform(first, first + g.cells(), fixed.begin(),
+                      [=] __device__(int k) -> double { return rho[k] - div(Node(g, k), k); });
+    return fixed;
+}
+// max |div E - (rho - background)|, without the wall nodes (the conductor's surface charge is not evolved) and the
+// quake's star and edges.
+double gauss_error(const Fields& f, const Grid& g, const Device<double>& background, const Quake& quake) {
+    const Quake q = quake;
+    const DivE div = div_e(f);
     const double *rho = ptr(f.rho), *bg = ptr(background);
     auto first = thrust::make_counting_iterator(0);
     return thrust::transform_reduce(first, first + g.cells(), [=] __device__(int k) -> double {
         const Node n(g, k);
         for (int d = 0; d < 3; ++d)
             if (g.wall[d] && n.i[d] == 0) return 0;
-        const double div =
-            double(ex[k] - ex[n.down[0]]) + double(ey[k] - ey[n.down[1]]) + double(ez[k] - ez[n.down[2]]);
-        const double r = fabs(div - (rho[k] - bg[k]));
+        if (q.cell > 0 && q.vacuum(n.i, g)) return 0;
+        const double r = fabs(div(n, k) - (rho[k] - bg[k]));
         return isfinite(r) ? r : INFINITY;
     }, 0.0, thrust::maximum<double>());
 }
@@ -221,6 +299,20 @@ double fadeev_Az(const Options& o, double x, double y) {
     for (int n = -2; n <= 2; ++n) A -= B0 * lam * (tail(y - y1 - n * Ly) - tail(y - y2 - n * Ly));
     return A + kick * std::sin(2 * M_PI * y / Ly);
 }
+// b += the discrete curl of a (a_c half a cell along c): B_x at (i, j+1/2, k+1/2), B_y at (i+1/2, j, k+1/2), B_z at
+// (i+1/2, j+1/2, k).
+void add_curl(const Options& o, const std::vector<double> (&a)[3], std::vector<double> (&b)[3]) {
+    const int n[3] = {o.g.n[0], o.g.n[1], o.g.n[2]};
+    const double h[3] = {o.L[0] / n[0], o.L[1] / n[1], o.L[2] / n[2]};
+    for (int id = 0; id < o.g.cells(); ++id) {
+        const int q[3] = {id % n[0], id / n[0] % n[1], id / (n[0] * n[1])};
+        int next[3];
+        for (int d = 0, stride = 1; d < 3; stride *= n[d], ++d) next[d] = q[d] + 1 < n[d] ? id + stride : id - q[d] * stride;
+        b[0][id] += (a[2][next[1]] - a[2][id]) / h[1] - (a[1][next[2]] - a[1][id]) / h[2];
+        b[1][id] += (a[0][next[2]] - a[0][id]) / h[2] - (a[2][next[0]] - a[2][id]) / h[0];
+        b[2][id] += (a[1][next[0]] - a[1][id]) / h[0] - (a[0][next[1]] - a[0][id]) / h[1];
+    }
+}
 // Random seed modes, the full code's draws (the same field in every run with the same rng). 1D (sic_seed_bz): B_z
 // modes m = 1..M along x with random phases. 2D and 3D (sic_seed_b): M modes with integer wave numbers in [-K, K]
 // along the active axes (not all zero; K = L / shortest per axis if the seed sets its shortest wave), random unit
@@ -272,14 +364,7 @@ void seed_modes(const Options& o, std::vector<double> (&b)[3]) {
             a[c][id] = sum;
         }
     }
-    for (int id = 0; id < cells; ++id) {  // B_x at (i, j+1/2, k+1/2), B_y at (i+1/2, j, k+1/2), B_z at (i+1/2, j+1/2, k)
-        const int q[3] = {id % n[0], id / n[0] % n[1], id / (n[0] * n[1])};
-        int next[3];
-        for (int d = 0, stride = 1; d < 3; stride *= n[d], ++d) next[d] = q[d] + 1 < n[d] ? id + stride : id - q[d] * stride;
-        b[0][id] += (a[2][next[1]] - a[2][id]) / h[1] - (a[1][next[2]] - a[1][id]) / h[2];
-        b[1][id] += (a[0][next[2]] - a[0][id]) / h[2] - (a[2][next[0]] - a[2][id]) / h[0];
-        b[2][id] += (a[1][next[0]] - a[1][id]) / h[0] - (a[0][next[1]] - a[0][id]) / h[1];
-    }
+    add_curl(o, a, b);
 }
 }  // namespace
 void initial_fields(const Options& o, Fields& f) {
@@ -287,6 +372,11 @@ void initial_fields(const Options& o, Fields& f) {
     const double h = o.dx;
     std::vector<double> b[3];
     for (auto& v : b) v.assign(cells, 0.0);
+    auto inside = [&](int c) {
+        std::vector<Real> v(cells);
+        for (int id = 0; id < cells; ++id) v[id] = Real(b[c][id] * h);
+        return v;
+    };
     if (o.problem == "fadeev")
         for (int k = 0; k < nz; ++k)
             for (int j = 0; j < ny; ++j)
@@ -297,11 +387,66 @@ void initial_fields(const Options& o, Fields& f) {
                     b[1][id] = -(fadeev_Az(o, x + h, y) - A) / h;
                     b[2][id] = o.fadeev.guide * o.fadeev.b0;
                 }
+    if (o.problem == "quake") {  // a dipole along y around a uniformly magnetized ball: A = G (z, 0, -x), G = sqrt(sigma) /
+        const Quake& q = o.quake;  // max(r, star)^3 (div B = 0, except across the box's faces, in the absorbing layer)
+        auto A = [&](int c, double i, double j, double k) {  // A_c on the edge of cell i, j, k along c; lengths in r
+            const double x = (i + (c == 0 ? .5 : 0)) * q.cell - q.center[0], y = j * q.cell - q.center[1];
+            const double z = (k + (c == 2 ? .5 : 0)) * q.cell - q.center[2], s = std::sqrt(x * x + y * y + z * z);
+            return std::sqrt(q.sigma) / std::pow(std::max(s, q.star), 3) * (c == 0 ? z : -x) / q.cell;
+        };
+        for (int k = 0; k < nz; ++k)
+            for (int j = 0; j < ny; ++j)
+                for (int i = 0; i < nx; ++i) {
+                    const int id = i + nx * (j + ny * k);
+                    const double ax = A(0, i, j, k), az = A(2, i, j, k);
+                    b[0][id] = A(2, i, j + 1, k) - az;
+                    b[1][id] = A(0, i, j, k + 1) - ax - (A(2, i + 1, j, k) - az);
+                    b[2][id] = -(A(0, i, j + 1, k) - ax);
+                }
+        for (int c = 0; c < 3; ++c) f.b0[c] = inside(c);
+    }
+    if (o.problem == "wind") {  // the star's dipole along y, curl A, in the wind's uniform field (div B = 0, also at the seam)
+        const Wind w = o.wind;
+        const Grid g = o.g;
+        std::vector<double> a[3];
+        for (int c = 0; c < 3; ++c) {
+            Device<double> at(cells);
+            auto first = thrust::make_counting_iterator(0);
+            thrust::transform(first, first + cells, at.begin(), [=] __device__(int id) -> double {
+                const double q[3] = {double(id % g.n[0]), double(id / g.n[0] % g.n[1]), double(id / (g.n[0] * g.n[1]))};
+                double x[3];
+                for (int d = 0; d < 3; ++d) x[d] = d < w.dim ? (q[d] + (d == c ? .5 : 0)) * w.cell - w.center[d] : 0;
+                return w.potential(c, x) * w.r;
+            });
+            a[c].resize(cells);
+            thrust::copy(at.begin(), at.end(), a[c].begin());
+        }
+        add_curl(o, a, b);
+        for (int c = 0; c < 3; ++c) f.b0[c] = inside(c);
+        for (double& y : b[1]) y += w.b0;
+    }
     seed_modes(o, b);
-    for (int c = 0; c < 3; ++c) {
-        std::vector<Real> inside(cells);
-        for (int id = 0; id < cells; ++id) inside[id] = Real(b[c][id] * h);
-        f.b[c] = inside;
+    for (int c = 0; c < 3; ++c) f.b[c] = inside(c);
+    if (o.problem == "wind") {  // E = -v x B: E_y = v B_z at (i, j+1/2, k), E_z = -v B_y at (i, j, k+1/2), v there;
+        Work scratch;           // smoothed as the current and the charge will be (--smooth)
+        const Wind& w = o.wind;
+        std::vector<double> e[2];
+        for (auto& v : e) v.resize(cells);
+        for (int id = 0; id < cells; ++id) {
+            const int i = id % nx, before = i ? id - 1 : id + nx - 1;
+            const double q[3] = {double(i), double(id / nx % ny), double(id / (nx * ny))};
+            for (int c = 1; c < 3; ++c) {
+                double at[3] = {q[0], q[1], q[2]}, x[3];
+                at[c] += .5;
+                const double v = w.speed() * w.flow(w.from_star(at, x)), *B = b[3 - c].data();
+                e[c - 1][id] = (c == 1 ? v : -v) * (B[id] + B[before]) / 2 * h;
+            }
+        }
+        for (int c = 1; c < 3; ++c) {
+            Device<double> start(e[c - 1].begin(), e[c - 1].end());
+            smooth(start, o.g, o.smooth, scratch);
+            thrust::copy(start.begin(), start.end(), f.e[c].begin());
+        }
     }
 }
 

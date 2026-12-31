@@ -2,8 +2,10 @@
 #include "sic.hpp"
 #include <cub/util_allocator.cuh>
 #include <thrust/copy.h>
+#include <thrust/for_each.h>
 #include <thrust/gather.h>
 #include <thrust/iterator/counting_iterator.h>
+#include <thrust/remove.h>
 #include <thrust/scan.h>
 #include <thrust/scatter.h>
 #include <thrust/sequence.h>
@@ -53,15 +55,26 @@ struct Lattice {
     Real q, u[3], perturb, h;     // an element's (lattice volume) or a particle's charge before the profile; the flow
     double dx, lambda, eps, chain_y;  // the Fadeev profile (chain_y < 0: uniform), c/w_p
     bool pic;
+    int star;                         // the density around a star (Species::star)
+    Quake quake;
+    Wind wind;
     __device__ Real offset(int d) const { return g.wall[d] ? Real(0) : h / 2; }
     __device__ double profile(const double* x) const {  // at a point in cells
+        if (star == 1) return quake.density(x, g);
+        if (star) return wind.density(x, star == 3, q < 0 ? -1 : 1);
         return chain_y < 0 ? 1.0 : fadeev_F(x[0] * dx, x[1] * dx, lambda, eps, chain_y);
     }
 };
-// A cold flow: the drift, plus (tests) u_d += perturb sin(2 pi x_d / L_d) along the active axes; no normal momentum on
-// a wall.
+// A cold flow: the drift (a wind's, around its star), plus (tests) u_d += perturb sin(2 pi x_d / L_d) along the active
+// axes; no normal momentum on a wall.
 template<int D> __device__ Vertex<D> cold(Pos<D> x, const Lattice& s) {
     Vertex<D> v{x, x, {s.u[0], s.u[1], s.u[2]}, 0};
+    if (s.star > 1) {
+        double at[3] = {0, 0, 0}, u[3];
+        for (int d = 0; d < D; ++d) at[d] = x.c[d] + double(x.f[d]);
+        s.wind.momentum(at, s.q < 0 ? -1 : 1, u);
+        for (int c = 0; c < 3; ++c) v.u[c] = Real(u[c]);
+    }
     for (int d = 0; d < D; ++d) {
         const double phase = (double(x.c[d]) + x.f[d]) / s.g.n[d];
         v.u[d] += s.perturb * Real(sin(6.283185307179586 * phase));
@@ -136,7 +149,7 @@ template<int D> __global__ void k_cells(Element<D>* out, int* mid, int cells, La
             for (int k = 0, bits = 0; k < 3; ++k) corner(e, k + 1, bits |= 1 << order[t][k]);
         }
         double mean = 1;
-        if (s.chain_y >= 0) {
+        if (s.chain_y >= 0 || s.star) {
             mean = 0;
             for (int p = 0; p <= D; ++p) {  // point p: weight a on corner p, b on the others
                 double x[3] = {0, 0, 0};
@@ -379,13 +392,35 @@ template<class T> void permute(Device<T>& v, const Scratch<int>& order) {  // v[
     thrust::gather(fast(), order.begin(), order.end(), v.begin(), out.begin());
     check(cudaMemcpyAsync(ptr(v), out.p, v.size() * sizeof(T), cudaMemcpyDeviceToDevice));
 }
+// Drops the elements (PIC: particles) without charge and the vertices that no element uses: the vacuum around a star.
+template<int D> void drop_vacuum(Mesh<D>& m) {
+    if (m.element.empty()) {
+        m.vertex.erase(thrust::remove_if(counted(), m.vertex.begin(), m.vertex.end(),
+                                         [] __device__(const Vertex<D>& v) { return v.q == 0; }), m.vertex.end());
+        return;
+    }
+    m.element.erase(thrust::remove_if(counted(), m.element.begin(), m.element.end(),
+                                      [] __device__(const Element<D>& e) { return e.q == 0; }), m.element.end());
+    const int nv = int(m.vertex.size()), ne = int(m.element.size());
+    Device<int> used(nv + 1, 0), index(nv + 1);
+    Element<D>* e = ptr(m.element);
+    int *u = ptr(used), *to = ptr(index);
+    auto first = thrust::make_counting_iterator(0);
+    thrust::for_each(fast(), first, first + ne, [=] __device__(int i) { for (int v : e[i].v) u[v] = 1; });
+    thrust::exclusive_scan(fast(), used.begin(), used.end(), index.begin());
+    thrust::for_each(fast(), first, first + ne, [=] __device__(int i) { for (int& v : e[i].v) v = to[v]; });
+    Device<Vertex<D>> kept(index.back());
+    thrust::copy_if(counted(), m.vertex.begin(), m.vertex.end(), used.begin(), kept.begin(),
+                    [] __device__(int k) { return k == 1; });
+    m.vertex.swap(kept);
+}
 }  // namespace
 
 template<int D> Mesh<D> initial_mesh(const Options& o, const Species& sp) {
     const Grid& g = o.g;
     const double h = 1.0 / o.vpc, unit = sp.charge * sp.density * o.dx * o.dx;  // charge per cell volume (inside)
     Lattice s{g, {1, 1, 1}, o.vpc, o.ppc, 1, Real(0), {Real(sp.u[0]), Real(sp.u[1]), Real(sp.u[2])}, Real(sp.perturb),
-              Real(h), o.dx, o.fadeev.lambda, o.fadeev.eps, sp.chain_y, o.pic};
+              Real(h), o.dx, o.fadeev.lambda, o.fadeev.eps, sp.chain_y, o.pic, sp.star, o.quake, o.wind};
     Mesh<D> m;
     m.qm = Real(sp.charge / sp.mass);
     if (o.pic) {
@@ -407,6 +442,7 @@ template<int D> Mesh<D> initial_mesh(const Options& o, const Species& sp) {
     }
     k_vertices<D><<<blocks(m.vertex.size()), threads>>>(ptr(m.vertex), int(m.vertex.size()), s);
     check(cudaGetLastError());
+    if (sp.star) drop_vacuum(m);
     return m;
 }
 

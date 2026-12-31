@@ -782,6 +782,180 @@ void fadeev_state(bool pic) {
     std::snprintf(what, sizeof what, "2D %s Fadeev chain: sheet current = curl B (to the profile's dx^2)", pic ? "PIC" : "SIC");
     expect(worst / peak < (pic ? .01 : .004) && w.read_status() == 0, what, worst / peak);
 }
+// 11b. The quake (a small star, r = 12): div B = 0 and the plasma's charge against its profile's integral on a finer
+// lattice of points; with the ground at rest nothing moves (to round-off); with the quake Gauss's law holds outside the
+// star and the edges, and the wave at r on the axis follows the ground's motion (up first: +E_z), about .6 of --amp strong
+// in its first half and .7 to .8 in its second.
+void quake(bool pic) {
+    Options o;
+    o.problem = "quake";
+    o.pic = pic;
+    o.ppc = 8;
+    o.refine = pic ? 0 : 2;
+    const int n = 54;
+    Quake& q = o.quake;
+    q.r = 12;
+    o.g = grid(3, n, 2);
+    for (double& side : o.L) side = q.side * q.r;
+    o.dx = o.L[0] / n;
+    q.cell = o.dx / q.r;
+    const char* engine = pic ? "PIC" : "SIC";
+    char what[96];
+    Work w;
+    auto start = [&](Fields& f, std::vector<Mesh<3>>& m) {
+        initial_fields(o, f);
+        for (double charge : {-1., 1.}) {
+            Species s{"s", charge, 1, .5};
+            s.star = 1;
+            m.push_back(initial_mesh<3>(o, s));
+        }
+    };
+    auto density = [&](Fields& f, const std::vector<Mesh<3>>& m) {
+        thrust::fill(f.rho.begin(), f.rho.end(), 0.0);
+        for (const Mesh<3>& s : m) deposit_density(s, o.g, false, f.rho, w);
+    };
+    const double amp = q.amp;
+    {
+        q.amp = 0;
+        Fields f(o.g);
+        std::vector<Mesh<3>> m;
+        start(f, m);
+        const thrust::host_vector<Real> b[3] = {f.b[0], f.b[1], f.b[2]};
+        double div = 0, field = 0;
+        for (int k = 0; k + 1 < n; ++k)
+            for (int j = 0; j + 1 < n; ++j)
+                for (int i = 0; i + 1 < n; ++i) {
+                    const int id = o.g.index(i, j, k);
+                    div = worse(div, std::fabs(double(b[0][id + 1]) - b[0][id] + b[1][o.g.index(i, j + 1, k)] - b[1][id] +
+                                               b[2][o.g.index(i, j, k + 1)] - b[2][id]));
+                    field = std::max(field, std::fabs(double(b[1][id])));
+                }
+        std::snprintf(what, sizeof what, "quake, %s: div B = 0", engine);
+        expect(div / field < (sizeof(Real) == 8 ? 1e-13 : 1e-6), what, div / field);
+        deposit_density(m[1], o.g, false, f, w);
+        double charge = 0, integral = 0;
+        for (double x : host(f.rho)) charge += x;
+        const int fine = 4 * n;
+        for (int k = 0; k < fine; ++k)
+            for (int j = 0; j < fine; ++j)
+                for (int i = 0; i < fine; ++i) {
+                    const double at[3] = {(i + .5) / 4, (j + .5) / 4, (k + .5) / 4};
+                    integral += .5 * o.dx * o.dx * q.density(at, o.g) / 64;
+                }
+        std::snprintf(what, sizeof what, "quake, %s: the plasma's charge is its profile's", engine);
+        expect(std::fabs(charge / integral - 1) < .01, what, charge / integral - 1);
+        for (int t = 1; t <= 4; ++t) step(t, m, o, f, w);
+        double moved = field_energy(f, false);
+        for (const Mesh<3>& s : m) moved += kinetic(s, false).energy;
+        std::snprintf(what, sizeof what, "quake, %s: nothing moves around a star at rest", engine);
+        expect(moved < 1e-30 && w.read_status() == 0, what, moved);
+    }
+    q.amp = amp;
+    Fields f(o.g);
+    std::vector<Mesh<3>> m;
+    start(f, m);
+    density(f, m);
+    const Device<double> background = f.rho;
+    const int axis = o.g.index(int(std::lround((q.center[0] + 1) / q.cell)), n / 2, n / 2);  // (E_z half a cell from the axis)
+    double crest = 0, trough = 0, gauss = 0;
+    const int steps = int(1.3 * q.r / (double(o.g.dt) * o.dx));  // (the wave's last zero has passed r)
+    for (int t = 1; t <= steps; ++t) {
+        step(t, m, o, f, w);
+        const double e = Real(f.e[2][axis]) / (std::sqrt(q.sigma) * o.dx * q.amp);
+        crest = std::max(crest, e);
+        if (crest > .3) trough = std::min(trough, e);
+        if (t % 8 && t != steps) continue;
+        density(f, m);
+        gauss = worse(gauss, gauss_error(f, o.g, background, q) / (o.dx * o.dx));
+    }
+    std::snprintf(what, sizeof what, "quake, %s: Gauss's law outside the star and the edges", engine);
+    expect(gauss < (sizeof(Real) == 8 ? 1e-11 : 1e-3) && w.read_status() == 0, what, gauss);
+    std::snprintf(what, sizeof what, "quake, %s: the wave at r, first half, over --amp", engine);
+    expect(crest > .5 && crest < .8 && trough < -.6 && trough > -1, what, crest);
+}
+// 11c. The wind (a small star, r = 4): div B = 0 also across the periodic faces; the star's field at r and, against the
+// formula from which the plasma's start is made, 1.75 r upstream; the charge of the two parts of the plasma is div E;
+// Gauss's law with a smoothed current; and where the wind flows freely the star's field moves along with it: E = -v x B
+// still holds after 20 steps (without the start's current it is off by several times more).
+template<int D> void wind(bool pic) {
+    Options o;
+    o.problem = "wind";
+    o.pic = pic;
+    o.ppc = D == 2 ? 4 : 8;
+    o.refine = pic ? 0 : 2;
+    o.smooth = 2;
+    Wind& w = o.wind;
+    w.r = 4;
+    w.dim = D;
+    w.side[0] = 6, w.side[1] = w.side[2] = 5;
+    w.center[1] = w.center[2] = 2.5;
+    const int per = D == 2 ? 24 : 12;  // cells per r
+    o.g = grid(D, 6 * per, 1);
+    o.g.n[1] = 5 * per;
+    if (D == 3) o.g.n[2] = 5 * per;
+    o.dx = w.r / per;
+    for (int d = 0; d < 3; ++d) o.L[d] = o.g.n[d] * o.dx;
+    w.cell = o.dx / w.r;
+    const char* engine = pic ? "PIC" : "SIC";
+    char what[112];
+    Work work;
+    Fields f(o.g);
+    initial_fields(o, f);
+    std::vector<Mesh<D>> m;
+    for (int part : {2, 3})
+        for (double charge : {-1., 1.}) {
+            Species s{"s", charge};
+            s.star = part;
+            m.push_back(initial_mesh<D>(o, s));
+        }
+    if (!pic) {
+        std::snprintf(what, sizeof what, "wind %dD: div B = 0", D);
+        const double div = divergence(f, o.g) / (w.u * o.dx * 8);  // (over the field in the ball)
+        expect(div < (sizeof(Real) == 8 ? 1e-13 : 1e-6), what, div);
+        auto field = [&](double s) {  // B_y without the wind's, s upstream of the star (it sits half a cell from the node)
+            const int id = o.g.index(int(std::lround((w.center[0] - s) / w.cell)), o.g.n[1] / 2, D == 3 ? o.g.n[2] / 2 : 0);
+            double b = 0;
+            for (int i : {id, id - 1}) b += (D == 3 ? (f.b0[1][i] + f.b0[1][i - o.g.n[0] * o.g.n[1]]) / 2 : double(f.b0[1][i])) / 2;
+            return b / o.dx;
+        };
+        const double x[3] = {-1.75, 0, 0};
+        double b[3];
+        w.swept(x, b);
+        std::snprintf(what, sizeof what, "wind %dD: the star's field at r (small box: 5 to 10%% more)", D);
+        expect(std::fabs(-field(1) / w.field() - 1.07) < .05, what, -field(1) / w.field());
+        std::snprintf(what, sizeof what, "wind %dD: the field on the grid is the formula's", D);
+        expect(std::fabs(field(1.75) / (b[1] - w.b0) - 1) < .02, what, field(1.75) / (b[1] - w.b0) - 1);
+    }
+    auto density = [&] {
+        thrust::fill(f.rho.begin(), f.rho.end(), 0.0);
+        for (const Mesh<D>& s : m) deposit_density(s, o.g, false, f.rho, work);
+        smooth(f.rho, o.g, o.smooth, work);
+    };
+    density();
+    const Device<double> background = fixed_charge(f, o.g);
+    double rest = 0, moving = 0;
+    const std::vector<double> charge = host(f.rho), fixed = host(background);
+    for (std::size_t k = 0; k < charge.size(); ++k) rest = worse(rest, std::fabs(fixed[k])), moving = std::max(moving, std::fabs(charge[k]));
+    std::snprintf(what, sizeof what, "wind %dD, %s: the plasma's charge is div E", D, engine);
+    expect(D == 2 ? rest < 1e-3 * o.dx * o.dx : rest < .4 * moving, what, D == 2 ? rest / (o.dx * o.dx) : rest / moving);
+    double gauss = 0;
+    for (int t = 1; t <= 20; ++t) step(t, m, o, f, work);
+    density();
+    gauss = gauss_error(f, o.g, background) / (o.dx * o.dx);
+    std::snprintf(what, sizeof what, "wind %dD, %s: Gauss's law, smoothed current", D, engine);
+    expect(gauss < (sizeof(Real) == 8 ? 1e-12 : 2e-3) && work.read_status() == 0, what, gauss);
+    const thrust::host_vector<Real> e = f.e[2], b = f.b[1];
+    double off = 0;
+    for (int id = 0; id < o.g.cells(); ++id) {
+        const int i = id % o.g.n[0];
+        const double at[3] = {double(i), double(id / o.g.n[0] % o.g.n[1]), id / (o.g.n[0] * o.g.n[1]) + (D == 3 ? .5 : 0)};
+        double x[3];
+        if (w.from_star(at, x) > 2.2) off = worse(off, std::fabs(e[id] + w.speed() * (double(b[id]) + b[i ? id - 1 : id + o.g.n[0] - 1]) / 2));
+    }
+    off /= w.speed() * w.b0 * o.dx;
+    std::snprintf(what, sizeof what, "wind %dD, %s: the free wind carries its field", D, engine);
+    expect(off < .02, what, off);
+}
 // 12. Conducting walls (y): an element or particle near a wall deposits (density and current) what it and its mirror
 // image (charge -q, y -> -y at both time levels, u_y -> -u_y) deposit in a periodic box twice as tall (the image of y
 // is 32 - y there, for both walls), on every node off the wall rows: the fold is the gather's mirror, transposed.
@@ -1694,8 +1868,16 @@ void command_line(const std::string& path) {
         {w1 + "--seed 1e30 --steps 1 --no-snapshot", single ? "non-finite position or momentum" : " s -> ", !single,
          false},
         {w2 + "--order x", "expected a finite number", false, false},
-        {"--problem bogus", "weibel or fadeev", false, false},
+        {"--problem bogus", "weibel, fadeev, quake or wind", false, false},
         {"--problem fadeev --dim 1", "dim 2 or 3", false, false},
+        {"--problem quake --dim 2", "quake: dim 3", false, false},
+        {"--problem quake --dim 3 --radius 10 --steps 2 --no-snapshot", " s -> ", true, false},
+        {"--problem quake --dim 3 --radius -1 --steps 2", "radius, sigma, wave, patch > 0", false, false},
+        {"--problem wind --dim 1", "wind: dim 2 or 3", false, false},
+        {"--problem wind --dim 2 --radius 3 --nx 192 --steps 2 --no-snapshot", " s -> ", true, false},
+        {"--problem wind --dim 3 --radius 3 --nx 48 --b0 -.6 --smooth 0 --steps 2 --no-snapshot", " s -> ", true, false},
+        {"--problem wind --dim 3 --ly 12", "the box is too small", false, false},
+        {"--problem fadeev --dim 2 --smooth 1", "smooth: 0..64, periodic boxes", false, false},
         {f2 + "--islands 3", "even, with a kick", false, false},
         {w1 + "--mass nobody=2 --steps 1", "no species name contains nobody", false, false},
         {w1 + "--mass ions=1836 --steps 2 --no-snapshot", "species ions: charge 1, mass 1836", true, false},
@@ -1800,6 +1982,8 @@ int main(int, char** argv) {
     langmuir<3>(true, 1, false, false, false, -1, 1, .25);
     weibel_growth(false, 1); weibel_growth(false, 2); weibel_growth(true, 2);
     seed_divergence<2>(); seed_divergence<3>(); seed_shortest<2>(); seed_shortest<3>(); fadeev_state(false); fadeev_state(true); initial_energies();
+    quake(false); quake(true);
+    wind<2>(false); wind<2>(true); wind<3>(false); wind<3>(true);
     columns();
     phase_images();
     diagnostic_sums();

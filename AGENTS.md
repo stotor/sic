@@ -8,9 +8,9 @@ deposit works, the tests); this is the short version, with the traps.
 - `src/deposit.cu`: the exact element deposit, curved 1D elements, PIC, the walls' fold, 3D column and phase-space
   images; compiled once per dimension (`-DSIC_DIM=1|2|3`).
 - `src/mesh.cu`: initial lattices and particles, Morton sort, refinement.
-- `src/fields.cu`: vertex push, Yee update, diagnostics, initial fields.
-- `src/main.cu`: options, the two problems (`set_problem`), the time loop, all output.
-- `tests/test.cu`: the tests, 165 checks; they also run the program built next to them.
+- `src/fields.cu`: vertex push, Yee update, smoothing, the quake's ground and absorbing layer, diagnostics, initial fields.
+- `src/main.cu`: options, the four problems (`set_problem`), the time loop, all output.
+- `tests/test.cu`: the tests, 193 checks; they also run the program built next to them.
 - `tools/view.py`: plots a run's history.csv and turns its density frames into PNGs (numpy, matplotlib).
 - `build/` and `out/` (put runs there) are git-ignored.
 
@@ -25,8 +25,8 @@ deposit works, the tests); this is the short version, with the traps.
 - Make does not track ARCH, NVCC or flags: `make clean` after changing them.
 
 ## Tests
-- On a GPU: `./build/test` and `./build/test-single`, 165 checks each (16 s and 10 s on an RTX 3090 Ti). Each check
-  prints PASS or FAIL and its value; the last line is "ALL PASSED: 0 failure(s)". Scratch runs go to
+- On a GPU: `./build/test` and `./build/test-single`, 193 checks each (2.5 and 1 minutes on an RTX 3090 Ti, side by
+  side). Each check prints PASS or FAIL and its value; the last line is "ALL PASSED: 0 failure(s)". Scratch runs go to
   `/tmp/sic_test_*` and are removed.
 - Run both suites after any change in `src/` (the deposit above all), then the quick test below.
 

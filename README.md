@@ -2,8 +2,9 @@
 
 A compact CUDA code for **SIC (simplex-in-cell) and PIC in 1D, 2D and 3D**: cold species, each with its own charge
 and mass, exact charge-conserving element deposits, length-based refinement, curved 1D elements, conducting walls. It
-sets up two problems, **Weibel** (filamentation of counter-streaming beams) and **Fadeev** (island coalescence), with
-the SIC paper's runs (named below) as defaults. Five source files (about 3,350 lines), no `.inc` fragments, no switches between
+sets up four problems: **Weibel** (filamentation of counter-streaming beams) and **Fadeev** (island coalescence), with
+the SIC paper's runs (named below) as defaults, **Quake** (a wave from a magnetized star that breaks) and **Wind** (a
+magnetized star in a pair wind). Five source files (about 3,760 lines), no `.inc` fragments, no switches between
 alternative implementations. Everything runs on the GPU; the host parses options, launches kernels and writes output.
 
 It is a rewrite of two earlier codes by the same group: a large research code (the "full code" below: ~29,500 lines,
@@ -100,6 +101,47 @@ B0 / (2 lam |Z| n), below c). A field-only kick dA_z = kick B0 lam cos(x / 2 lam
 - The sheets' density enters as each element's charge: the profile's mean over the element (a degree-2 rule); PIC
   particles carry the profile at their position.
 
+**Quake** (`--problem quake`, 3D): a magnetized star in a cold pair plasma at rest. The ground on its +x side rises and
+sinks once and sends out a wave. The star's field falls as 1 / s^3 with the distance s and the wave's only as 1 / s, so
+near s = R the wave's second half almost cancels the star's field; there the wave steepens and breaks.
+- The star: a ball of radius 0.3 R with a dipole along y, whose field on the equator is sqrt(sigma) at R (`--radius`, in
+  c/w_p; `--sigma`). Inside it E = -v x B, v along the radius: a Gaussian patch of `--patch` degrees around +x, one sine
+  period in time. The wave is `--wave` R long; at R its first half is about 0.6 and its second about 0.8 of `--amp` times
+  the star's field there. A steady current holds the star's field: its discrete curl is left out of Ampere's law, so
+  nothing moves before the quake (to round-off).
+- The plasma: `electrons` and `positrons` (half each) of density (R / s)^3, beyond 0.6 R and within 80 degrees of the +x
+  axis; elements without charge are dropped at the start.
+- The box: a cube of 2.2 R with the star at (0.55, 1.1, 1.1) R. A layer 0.12 R thick at its faces absorbs waves.
+- Defaults: R 20, sigma 100, amplitude 0.8, wave 0.5, patch 35; cells of 0.5 c/w_p (88^3), dt 0.4 dx / sqrt(3), until
+  t = 1.45 R (the wave has reached the far layer); refinement 2 cells with at most 8M vertices per species. In single
+  precision on an RTX 3090 Ti: 14M vertices at the end, 25 s, 9.8 GiB. R 30 reaches the 8M at t = 1.1 R;
+  `--refine 4 --max-vertices 12000000` takes it to the end (about 22M vertices, 4 minutes, 12 GiB).
+- For scaling studies raise `--radius` (the default `--nx` keeps the cell size). The load is uneven by nature: no plasma
+  behind the star, and the refinement gathers where the wave breaks.
+
+**Wind** (`--problem wind`, 2D, 3D): a magnetized star at rest in a cold pair wind that carries a magnetic field, as in
+the double pulsar, where one pulsar's wind blows on the other's magnetosphere (a pulsar's wind is much faster than the
+default here, and the star does not spin).
+- The wind: `wind_electrons` and `wind_positrons`, density 1 each, momentum `--flow` U along +x (default 1: v = 0.71),
+  with a field `--b0` along +y (0.6). It is opposite to the star's field where the two meet, so they join there and the
+  star is open; `--b0 -0.6` puts them side by side, and the star is closed.
+- The star: a ball of radius 0.5 R with a dipole along y, held by a steady current as the quake's. `--radius` R (c/w_p)
+  sets its strength: at R, squeezed to twice its value, its field balances the wind's push, so the wind stops near R:
+  B(R)^2 = U v + b0^2 (1 + v^2) / 4. Around it, from 0.6 R to 1.1 R, its own plasma at rest: `star_electrons` and
+  `star_positrons`, density 1 each. A particle that enters the ball flies on through it.
+- The start: the plasma flows at v S(s) x^, S rising from 0 at 0.93 R to 1 at 1.5 R from the star, and E = -v x B of
+  the whole field. The charge div E and the current J = v x dB/dt that go with it are in the plasma's density and drift,
+  so from the first step the star's field in the wind is carried along with it. A random seed of 0.003 (`--seed`).
+- The box is periodic, 8 R x 6.67 R x 6.67 R with the star 2.5 R from the left (2D: 16 R x 9 R, 7 R), `--nx` a multiple
+  of 6 (2D: of 16); the star's periodic images are in its field. The wind's far side comes round after about 8 R / v.
+- `--smooth` (default 4 here): a cold stream makes noise at the scale of a cell. Each pass of (1 2 1) / 4 along every axis
+  over the current damps it; Gauss's law then holds for the charge smoothed the same way (`rho` in the output, too).
+- Defaults: R 6, cells of 0.5 c/w_p (96 x 80 x 80; 2D: 0.1, 960 x 540), dt 0.4 dx / sqrt(dim), until t = 3.5 R (2D: 4.5
+  R), refinement 2 cells with at most 8M vertices per species. In single precision on an RTX 3090 Ti: 17M vertices at
+  the end, 36 s, 7.5 GiB (2D: 13M, 10 s, 2.6 GiB).
+- For scaling studies raise `--radius` and `--nx` together. The load is uneven by nature: the refinement gathers in the
+  sheet where the wind meets the star's field and in the tail behind it.
+
 **Species: charge and mass.** `--charge NAME=Z` and `--mass NAME=M` set the charge (in e) and mass (in m_e) of every
 species whose name contains NAME, after the problem has made them: `--mass positrons=25` turns both Fadeev positron
 species into ions of mass 25, `--mass ions=1836` makes Weibel's ions mobile. A mass `inf` is immobile: such a species
@@ -110,9 +152,9 @@ species together, so every run starts neutral. A Fadeev sheet's drift follows it
 
 | Option | Meaning |
 |---|---|
-| `--problem weibel\|fadeev`, `--dim 1\|2\|3` | the problem (Fadeev: 2D or 3D) |
-| `--nx N`, `--lx --ly --lz` | cells along x (4..65536 per axis); box lengths in c/w_p (Fadeev: x from `--islands`) |
-| `--steps`, `--dt` | steps; time step in 1/w_p (default 0.9 dx / sqrt(dim); curved elements: dt / dx <= 0.76) |
+| `--problem weibel\|fadeev\|quake\|wind`, `--dim 1\|2\|3` | the problem (Fadeev, Wind: 2D or 3D; Quake: 3D) |
+| `--nx N`, `--lx --ly --lz` | cells along x (4..65536 per axis); box lengths in c/w_p (Fadeev: x from `--islands`; Quake: 2.2 R; Wind: 8, 6.67, 6.67 R, 2D 16, 9 R) |
+| `--steps`, `--dt` | steps; time step in 1/w_p (default 0.9 dx / sqrt(dim), Quake and Wind 0.4; curved elements: dt / dx <= 0.76) |
 | `--engine sic\|pic`, `--order N` | SIC orders 0..4 in 1D, 0..2 in 2D and 3D; PIC orders 1..2 |
 | `--gather sameshape\|galerkin` | field interpolation: order N along every axis at the field's own position (default; the full code's SAMESHAPE, every run of the SIC paper), or order N - 1 along a field's half-cell axes (Galerkin) |
 | `--vpc N`, `--ppc N`, `--curved` | SIC vertices per cell and axis; PIC particles per cell (a square in 2D, a cube in 3D; default 4, 3D 8); 1D SIC quadratic elements (an extra midpoint vertex per element), orders 1..4 |
@@ -120,6 +162,9 @@ species together, so every run starts neutral. A Fadeev sheet's drift follows it
 | `--charge NAME=Z`, `--mass NAME=M` | species charge and mass (above) |
 | `--u UX,UY,UZ` | Weibel beam momenta |
 | `--b0 --lambda --eps --kick --guide --bg --islands` | Fadeev parameters |
+| `--radius --sigma --amp --wave --patch` | Quake parameters |
+| `--radius --flow --b0` | Wind parameters |
+| `--smooth N` | N passes of (1 2 1) / 4 along every axis over the current, each step (default 0, Wind: 4); periodic boxes |
 | `--seed A`, `--seed-rng R`, `--seed-modes M`, `--seed-shortest W` | random B seed: amplitude and generator; number of modes and, in 2D and 3D, their shortest wave along an axis (c/w_p; default: a number of waves per box length) |
 | `--diag-every N`, `--fields-every N`, `--sort-every N`, `--no-snapshot` | history sampling (0: final only; a sample costs a density deposit and a few reductions); field dumps; Morton re-sort interval (0: at the start only); skip the final CSVs |
 | `--render-every N`, `--render-substeps K`, `--render-scale S`, `--render-window U0,U1,V0,V1`, `--render NAME,...`, `--render-smooth` | density images: 2D exact, 3D columns (below) |
@@ -188,12 +233,12 @@ last). Everything in plasma units. Every file is closed explicitly: a failed wri
 
 | File | Lines | Contents |
 |---|---|---|
-| `src/sic.hpp` | 436 | units, types (positions as integer cell + offset, vertices, elements, a species' mesh, fields, options and species), B-splines and the window basis (compile-time tables in constant memory), gather and Boris push, the refinement vote, the functions of each file, the time step |
+| `src/sic.hpp` | 582 | units, types (positions as integer cell + offset, vertices, elements, a species' mesh, fields, options and species), B-splines and the window basis (compile-time tables in constant memory), gather and Boris push, the refinement vote, the functions of each file, the time step |
 | `src/deposit.cu` | 1182 | the exact element deposit (signed corners, simplex moments, bisection into pieces; consecutive blocks spread over the element list), curved 1D elements, PIC particles (fused push and deposit), the fold at walls, 3D column images, phase-space images |
-| `src/mesh.cu` | 499 | a species' initial lattice or particles (with the Fadeev profile), the Morton sort (by path class within blocks), refinement |
-| `src/fields.cu` | 315 | the vertex push, the Yee update, the diagnostics (energies, momentum, spectra), the problems' initial magnetic fields |
-| `src/main.cu` | 931 | options and the two problems, the loop, output (history, field and mesh dumps, density images, phase-space frames, spectra, snapshot) |
-| `tests/test.cu` | 1814 | tests against independent references (below) |
+| `src/mesh.cu` | 535 | a species' initial lattice or particles (with the Fadeev, Quake and Wind profiles), the Morton sort (by path class within blocks), refinement |
+| `src/fields.cu` | 460 | the vertex push, the Yee update, the smoothing of the current, the quake's moving ground and absorbing layer, the diagnostics (energies, momentum, spectra), the problems' initial fields |
+| `src/main.cu` | 1006 | options and the four problems, the loop, output (history, field and mesh dumps, density images, phase-space frames, spectra, snapshot) |
+| `tests/test.cu` | 1998 | tests against independent references (below) |
 | `tools/view.py` | 77 | a quick look at a run: history.csv plotted, density frames as PNGs (Python, numpy, matplotlib) |
 
 A reading order:
@@ -328,10 +373,10 @@ conductor's surface charge is not evolved).
 
 ## Tests
 
-`make build/test build/test-single`, then run both on a GPU, `./build/test` and `./build/test-single` (seconds each;
-they also run the program built next to them, in scratch directories under /tmp that they remove). Each check prints
-PASS or FAIL and its measured value; a run ends with "ALL PASSED: 0 failure(s)". A status bit set on the GPU or a NaN
-error fails a test. 165 checks in each precision:
+`make build/test build/test-single`, then run both on a GPU, `./build/test` and `./build/test-single` (2.5 and 1
+minutes on an RTX 3090 Ti, side by side; they also run the program built next to them, in scratch directories under
+/tmp that they remove). Each check prints PASS or FAIL and its measured value; a run ends with "ALL PASSED: 0
+failure(s)". A status bit set on the GPU or a NaN error fails a test. 193 checks in each precision:
 - **density moments** of random elements of every size against an exact oracle (B-splines reproduce polynomials up
   to their order; the simplex means come from barycentric expansion, independent of the deposit code);
 - **additivity**: an element deposits exactly what its 2^(3D) material sub-elements deposit, cut configurations
@@ -347,6 +392,11 @@ error fails a test. 165 checks in each precision:
 - **the problems' initial fields**: div B = 0 for the random seeds and the Fadeev field; a seed with a shortest wave has
   nothing shorter and the expected rms B; the initial magnetic energies of W1D, P22 and R3D equal the full code's; the
   Fadeev sheets' current = curl B to the profile's dx^2 (0.25% at dx 0.13);
+- **the quake** (SIC and PIC): div B = 0, the plasma's charge against its profile's integral, nothing moves while the
+  ground is at rest (to round-off), Gauss's law outside the star and the layer, the wave's strength and sign at R;
+- **the wind** (2D and 3D, SIC and PIC): div B = 0 also across the periodic faces, the star's field at R, the plasma's
+  charge against div E, Gauss's law with a smoothed current, and E = -v x B in the free wind after 20 steps (it fails
+  without the start's current);
 - **walls**: an element or particle near a wall deposits what it and its mirror image deposit in a periodic box twice
   as tall;
 - **images**: a uniform species draws its density in every pixel (electrons and positive species, flat and smooth,

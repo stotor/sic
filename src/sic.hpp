@@ -62,9 +62,145 @@ struct Species {
     double charge = -1, mass = 1, density = 1;  // density n / n0 (a Fadeev sheet: its peak factor times the profile)
     double u[3] = {0, 0, 0};                    // drift momentum, gamma v / c
     double chain_y = -1;                        // Fadeev sheet: the y of its chain (c/w_p); < 0: uniform
+    int star = 0;                               // the density around a star: 1 Quake::density; 2 a wind, 3 its star's own
     double perturb = 0;                         // (tests) u_d += perturb sin(2 pi x_d / L_d) along the active axes
 };
 struct Fadeev { double b0 = 1.6, lambda = 1, eps = .4, kick = -.5, guide = 0, bg = 0; int islands = 2; };  // (bg: main.cu)
+__host__ __device__ inline double ease(double u) {  // 0 to 1 with zero first and second derivatives at both ends
+    u = u < 0 ? 0 : u > 1 ? 1 : u;
+    return u * u * u * (10 - 15 * u + 6 * u * u);
+}
+// A quake on one side of a magnetized star (3D; main.cu: set_problem). Lengths below r in units of r, c/w_p; angles in
+// degrees from the +x axis through the star's centre; the plasma's density at r is 1 on the axis, half of it each species.
+struct Quake {
+    double r = 20, sigma = 100;                  // the star's field on its equator: sqrt(sigma) / distance^3
+    double amp = .8, wave = .5, patch = 35;      // the wave against the star's field at r; its length; the patch's width
+    double star = .3, inner = .6, cone = 80;     // the star's radius; the plasma: beyond `inner`, within `cone`
+    double edge = .12;                           // the absorbing layer at the box's faces
+    double center[3] = {.55, 1.1, 1.1}, side = 2.2;  // the star in the box, a cube
+    double cell = 0;                             // the cell size (0: no quake)
+    __host__ __device__ double density(const double* at, const Grid& g) const {  // times a species' density; at: in cells
+        double x[3], r2 = 0;
+        for (int d = 0; d < 3; ++d) {
+            if (at[d] < 3 || at[d] > g.n[d] - 3) return 0;  // (no element across the periodic seam)
+            x[d] = at[d] * cell - center[d];
+            r2 += x[d] * x[d];
+        }
+        const double s = sqrt(r2), angle = atan2(sqrt(x[1] * x[1] + x[2] * x[2]), x[0]) * 57.29577951308232;
+        return s <= inner ? 0 : ease((s - inner) / .06) * (1 - ease((angle - cone) / 12 + 1)) / (s * s * s);
+    }
+    __host__ __device__ bool vacuum(const int* i, const Grid& g) const {  // the star and the edges: E is prescribed there
+        double r2 = 0;
+        for (int d = 0; d < 3; ++d) {
+            if (fmin(double(i[d]), double(g.n[d] - i[d])) * cell < edge + cell) return true;
+            r2 += (i[d] * cell - center[d]) * (i[d] * cell - center[d]);
+        }
+        return sqrt(r2) < star + 2 * cell;
+    }
+};
+// A magnetized star in a cold pair wind (2D, 3D; main.cu: set_problem). Lengths below r in units of r, c/w_p: the distance at
+// which the star's field on its equator, squeezed to twice its strength, balances the wind's push. The start: the wind's
+// flow v = V S(s) x^ (S: 0 near the star, 1 beyond `full`) with E = -v x B of the whole field, the charge div E and the
+// current J = v x dB/dt that carry it, so the star's field in the wind moves along with it from the first step.
+struct Wind {
+    double r = 6, u = 1, b0 = .6;                  // the wind: momentum along +x, field along +y (< 0: along the star's at the nose)
+    double star = .5, hole = .6, own = 1.1;        // the ball that holds the dipole; the star's own plasma, `hole` to `own`
+    double rest = .93, full = 1.5, soft = .2;      // at rest within `rest`, the wind's speed beyond `full`; the edges' width
+    double center[3] = {2.5, 0, 0}, side[3] = {8, 20. / 3, 20. / 3};  // the star in the box; the box
+    double cell = 0;                               // the cell size (0: no wind)
+    int dim = 3;
+    __host__ __device__ double speed() const { return u / sqrt(1 + u * u); }
+    __host__ __device__ double field() const {  // the star's on its equator at r: (2 field)^2 / 2 = the wind's momentum flux
+        return sqrt(u * speed() + b0 * b0 * (1 + speed() * speed()) / 4);  // (density 1 of each species, and its field's)
+    }
+    // Calls f(x, s, g, dg) for the star and its periodic images: x from the image, s = |x|, the dipole's g(s) = field / s^dim
+    // (constant in the ball) and dg = g'(s) / s. A smooth cut far beyond the box ends the sum: it is periodic to round-off,
+    // and what the cut adds averages out over the images (its curl is below 1e-3 of the wind's field).
+    template<class F> __host__ __device__ void images(const double* x, F f) const {
+        const double cut = 1.5 * fmax(side[0], fmax(side[1], side[2])), b = field();
+        double y[3] = {0, 0, 0};
+        const int kz = dim > 2 ? int(cut / side[2]) + 1 : 0, ky = int(cut / side[1]) + 1, kx = int(cut / side[0]) + 1;
+        for (int k = -kz; k <= kz; ++k) {
+            y[2] = dim > 2 ? x[2] + k * side[2] : 0;
+            if (fabs(y[2]) >= cut) continue;
+            for (int j = -ky; j <= ky; ++j) {
+                y[1] = x[1] + j * side[1];
+                if (y[1] * y[1] + y[2] * y[2] >= cut * cut) continue;
+                for (int i = -kx; i <= kx; ++i) {
+                    y[0] = x[0] + i * side[0];
+                    const double s = sqrt(y[0] * y[0] + y[1] * y[1] + y[2] * y[2]);
+                    if (s >= cut) continue;
+                    const double q = s > star ? s : star, p = b / (dim > 2 ? q * q * q : q * q);
+                    double t = (s / cut - .3) / .7;
+                    t = t < 0 ? 0 : t;
+                    const double keep = 1 - ease(t), slope = -30 * t * t * (1 - t) * (1 - t) / (.7 * cut);
+                    f(y, s, p * keep, s > star ? p * (slope - dim * keep / s) / s : 0.0);
+                }
+            }
+        }
+    }
+    // The star's vector potential A = g (z, 0, -x) (2D: -g x along z), component c at x (from the star's centre).
+    __host__ __device__ double potential(int c, const double* x) const {
+        double a = 0;
+        if (c != 1 && (c == 2 || dim > 2))
+            images(x, [&](const double* y, double, double g, double) { a += c == 0 ? g * y[2] : -g * y[0]; });
+        return a;
+    }
+    // The whole field (the star's: curl A) times S(s).
+    __host__ __device__ void swept(const double* x, double* b) const {
+        double s[3] = {0, b0, 0};
+        images(x, [&](const double* y, double, double g, double dg) {
+            s[0] -= y[0] * y[1] * dg;
+            s[1] += (dim - 1) * g + (y[0] * y[0] + y[2] * y[2]) * dg;
+            s[2] -= y[1] * y[2] * dg;
+        });
+        const double S = flow(sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]));
+        for (int c = 0; c < 3; ++c) b[c] = S * s[c];
+    }
+    __host__ __device__ double flow(double s) const { return ease((s - rest) / (full - rest)); }
+    __host__ __device__ double from_star(const double* at, double* x) const {  // at: in cells; returns the distance
+        double s2 = 0;
+        for (int d = 0; d < 3; ++d) {
+            x[d] = d < dim ? at[d] * cell - center[d] : 0;
+            s2 += x[d] * x[d];
+        }
+        return sqrt(s2);
+    }
+    // div E, the charge density per unit charge: -V S'(s) / s (z B_y - y B_z) (in 2D: 0).
+    __host__ __device__ double charge(const double* x, double s) const {
+        if (dim < 3 || s <= rest || s >= full) return 0;
+        double b[3];
+        swept(x, b);
+        const double t = (s - rest) / (full - rest), S = ease(t);
+        return S > 0 ? -speed() * 30 * t * t * (1 - t) * (1 - t) / ((full - rest) * s * r) * (x[2] * b[1] - x[1] * b[2]) / S : 0;
+    }
+    // A species' density (charge sign q) at a point in cells: the wind's (beyond `own`) or the star's own plasma.
+    __host__ __device__ double density(const double* at, bool of_star, double q) const {
+        double x[3];
+        const double s = from_star(at, x), out = ease((s - own) / soft + .5);
+        const double part = of_star ? (1 - out) * ease((s - hole) / soft) : out;
+        return part > 0 ? part * fmax(1 + q * charge(x, s) / 2, .02) : 0;
+    }
+    // Its momentum there: the flow along x, and across it half of the current, J = V S x^ x dB/dt = -V^2 S x^ x d(S B)/dx.
+    __host__ __device__ void momentum(const double* at, double q, double* p) const {
+        double x[3], b[2][3];
+        const double s = from_star(at, x), v = speed() * flow(s), n = fmax(1 + q * charge(x, s) / 2, .02);
+        p[0] = p[1] = p[2] = 0;
+        if (v == 0) return;
+        for (int k = 0; k < 2; ++k) {
+            double y[3] = {x[0] + (k - .5) * cell, x[1], x[2]};
+            swept(y, b[k]);
+        }
+        double w[3] = {v, 0, 0};
+        const double j = v * speed() / (cell * r) * q / (2 * n);
+        w[1] = j * (b[1][2] - b[0][2]);
+        w[2] = -j * (b[1][1] - b[0][1]);
+        const double across = w[1] * w[1] + w[2] * w[2], most = (1 - v * v) / 2;  // (a fast wind carries less)
+        if (across > most) w[1] *= sqrt(most / across), w[2] *= sqrt(most / across);
+        const double gamma = 1 / sqrt(1 - v * v - fmin(across, most));
+        for (int c = 0; c < 3; ++c) p[c] = gamma * w[c];
+    }
+};
 // Random B modes: wave numbers up to kmax per axis (waves per box length), or with `shortest` > 0 every wave that is no
 // shorter than that along any axis (c/w_p; the same waves in a box of any size).
 struct Seed { double amplitude = 0; int modes = 0, kmax = 0; long long rng = 1; double shortest = 0; };
@@ -74,15 +210,18 @@ struct PhaseView { int axis[2]; double lo[2], hi[2]; };
 
 struct Options {  // the run as given on the command line (main.cu: parse)
     Grid g;                     // inside: cells and dx/c
-    std::string problem;        // weibel or fadeev (empty: the species and fields a test sets)
+    std::string problem;        // weibel, fadeev, quake or wind (empty: the species and fields a test sets)
     double dx = 1, L[3] = {16, 1, 1};  // cell size and box, c/w_p
     std::vector<Species> species;
     Fadeev fadeev;
+    Quake quake;
+    Wind wind;
     Seed seed;
     bool pic = false, curved = false, snapshot = true;
     int ppc = 0, vpc = 1, steps = 20, diag_every = 1, fields_every = 0, sort_every = 100;  // ppc 0: 4 (8 in 3D)
     Real refine = 0;                     // cells
     int refine_passes = 0;               // at most, per species and step (0: until no edge is too long)
+    int smooth = 0;                      // passes of (1 2 1) / 4 along every axis over the current, each step
     std::size_t max_vertices = 2000000;  // per species
     int render_every = 0, render_substeps = 1;  // density images (2D) and column images (3D): every N steps, K per step
     double render_scale = 10, render_window[4] = {0, 0, 0, 0};  // pixels per cell; u0 u1 v0 v1 (c/w_p; 0 0 0 0: box)
@@ -159,6 +298,8 @@ struct Fields {
     Device<Real> e[3], b[3];
     Device<double> j[3];  // the current of the last step, summed in double (step() zeroes it first)
     Device<double> rho;   // charge density (diagnostics)
+    Device<Real> b0[3];   // a star's own field, held by a steady current (quake, wind; else empty)
+    double time = 0;      // the quake's clock, r / c
     explicit Fields(const Grid& g) {
         for (int c = 0; c < 3; ++c) { e[c].resize(g.cells(), 0); b[c].resize(g.cells(), 0); j[c].resize(g.cells(), 0); }
         rho.resize(g.cells(), 0);
@@ -175,6 +316,7 @@ struct Work {  // GPU scratch, kept between steps
     Device<unsigned long long> keys, flags;   // refinement records and their ranks
     Device<int> owner, todo;                  // the records' elements; the elements to vote in the next pass
     Device<double> pad[3];                    // walls: the deposit's padded grid (deposit.cu: with_walls)
+    Device<double> line;                      // smooth
     int read_status() const { return status[0]; }
 };
 
@@ -388,8 +530,10 @@ template<int D>
 void phase_image(const Mesh<D>&, const Grid&, const PhaseView&, const int (&size)[2], double* image, Work&);
 // fields.cu
 template<int D> void push_vertices(Mesh<D>&, const Grid&, const Fields&, Work&);
-void advance_fields(Fields&, const Grid&);
-double gauss_error(const Fields&, const Grid&, const Device<double>& background);
+void smooth(Device<double>&, const Grid&, int passes, Work&);  // (1 2 1) / 4 along every axis (periodic boxes)
+void advance_fields(Fields&, const Grid&, const Quake& = Quake{});
+Device<double> fixed_charge(const Fields&, const Grid&);  // at the start: rho - div E, the immobile background
+double gauss_error(const Fields&, const Grid&, const Device<double>& background, const Quake& = Quake{});
 double field_energy(const Fields&, bool magnetic);  // (inside units)
 // A species' kinetic energy, sum of (gamma - 1) m, and momentum, sum of m u (inside units; the energy by the degree-2
 // rule, the momentum exact).
@@ -399,7 +543,7 @@ template<int D> Kinetic kinetic(const Mesh<D>&, bool curved);
 // from 10^spectrum_log0; below: the first bin, above: the last), each element integrated with kinetic's rule.
 constexpr int spectrum_bins = 300, spectrum_per_decade = 30, spectrum_log0 = -6;
 template<int D> void spectrum(const Mesh<D>&, bool curved, double scale, double* bins);  // adds (GPU, spectrum_bins)
-void initial_fields(const Options&, Fields&);  // the problem's B (Fadeev field, random seed modes), inside units
+void initial_fields(const Options&, Fields&);  // the problem's B (Fadeev, a star, random seed modes) and E (wind), inside units
 
 // Calls f(std::integral_constant<int, N>{}) for the run's shape order (orders 3 and 4 only in 1D): the run-time order
 // becomes a compile-time constant, decltype(order)::value inside the (generic) lambda f, instantiated for every order.
@@ -427,7 +571,9 @@ template<int D> void step(int n, std::vector<Mesh<D>>& species, const Options& o
             deposit_current(m, o.g, o.curved, f, w);
         }
     }
-    advance_fields(f, o.g);
+    if (o.smooth > 0)
+        for (Device<double>& j : f.j) smooth(j, o.g, o.smooth, w);
+    advance_fields(f, o.g, o.quake);
     for (Mesh<D>& m : species) {
         const std::size_t sorted = m.vertices_at_sort;
         if (o.sort_every > 0 && (n % o.sort_every == 0 || m.vertex.size() > sorted + sorted / 8)) sort_mesh(m, o.g);
